@@ -126,7 +126,7 @@ fun InAppPushBanner(
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = if (alert.targetTabName == "ADMIN") "Toca para abrir Disputa →" else "Toca para ver en Obras →",
+                            text = if (alert.targetTabName == "AI_ARBITER") "Toca para abrir Árbitro IA →" else "Toca para ver en Obras →",
                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                             color = AmberHighlight
                         )

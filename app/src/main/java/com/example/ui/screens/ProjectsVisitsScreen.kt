@@ -41,6 +41,7 @@ fun ProjectsVisitsScreen(
     onRespondAnnex: (String, String, Boolean) -> Unit,
     onMarkAnnexPaid: (String, String) -> Unit,
     onOpenDispute: (String) -> Unit,
+    onOpenAiArbiter: (ActiveProject) -> Unit,
     onConfirmBilateral: (String, Boolean) -> Unit,
     onMessage: (String) -> Unit,
     modifier: Modifier = Modifier
@@ -129,6 +130,7 @@ fun ProjectsVisitsScreen(
                     onRespondAnnex = { annexId, approve -> onRespondAnnex(project.id, annexId, approve) },
                     onMarkAnnexPaid = { annexId -> onMarkAnnexPaid(project.id, annexId) },
                     onOpenDispute = { onOpenDispute(project.id) },
+                    onOpenAiArbiter = { onOpenAiArbiter(project) },
                     onConfirmBilateral = { asClient -> onConfirmBilateral(project.id, asClient) }
                 )
             }
@@ -153,6 +155,7 @@ private fun ProjectCard(
     onRespondAnnex: (String, Boolean) -> Unit,
     onMarkAnnexPaid: (String) -> Unit,
     onOpenDispute: () -> Unit,
+    onOpenAiArbiter: () -> Unit,
     onConfirmBilateral: (Boolean) -> Unit
 ) {
     // Live wait timer when GPS arrival is registered during visit
@@ -479,6 +482,35 @@ private fun ProjectCard(
                         }
                     }
                 }
+            }
+        }
+
+        // AI-only autonomous arbitration trigger for disputed/defaulted projects
+        if (project.status == ProjectStatus.IMPAGO || project.disputeOutcome != null) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Button(
+                onClick = onOpenAiArbiter,
+                colors = ButtonDefaults.buttonColors(containerColor = GraphiteDeep),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("open_ai_arbiter_${project.id}")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.AutoAwesome,
+                    contentDescription = null,
+                    tint = AmberHighlight,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = if (project.disputeOutcome == DisputeOutcome.OPEN_48H) {
+                        "Árbitro IA · Solicitar decisión (${project.disputeRemainingHours}h rest.)"
+                    } else {
+                        "Ver dictamen del Árbitro IA"
+                    }
+                )
             }
         }
 

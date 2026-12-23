@@ -1,0 +1,143 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Helper functions
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string
+        && id.size() > 0
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_.-]+$');
+    }
+
+    function isValidAccountType(val) {
+      return val is string && val in ['CLIENTE', 'CONTRATISTA', 'ARQUITECTO'];
+    }
+
+    function isValidOptionalEmail(val) {
+      return val is string
+        && val.size() <= 160
+        && (val.size() == 0 || val.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$'));
+    }
+
+    function isValidOptionalPhone(val) {
+      return val is string && val.size() <= 30;
+    }
+
+    function isValidTimestamp(val) {
+      return val is timestamp && val <= request.time;
+    }
+
+    function isValidUserAccount(data, userId) {
+      let allowedKeys = [
+        'userId', 'activeAccountType', 'googleEmail', 'displayName',
+        'contactEmail', 'phone', 'zoneId', 'zoneName',
+        'clientProfileReady', 'contractorProfileReady',
+        'createdAt', 'updatedAt'
+      ];
+      return data.keys().hasAll([
+          'userId', 'activeAccountType', 'googleEmail', 'displayName',
+          'clientProfileReady', 'contractorProfileReady',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly(allowedKeys)
+        && data.userId is string && data.userId == userId
+        && isValidAccountType(data.activeAccountType)
+        && isValidOptionalEmail(data.googleEmail)
+        && data.displayName is string && data.displayName.size() <= 120
+        && (!('contactEmail' in data) || isValidOptionalEmail(data.contactEmail))
+        && (!('phone' in data) || isValidOptionalPhone(data.phone))
+        && (!('zoneId' in data) || (data.zoneId is string && data.zoneId.size() <= 40))
+        && (!('zoneName' in data) || (data.zoneName is string && data.zoneName.size() <= 80))
+        && data.clientProfileReady is bool
+        && data.contractorProfileReady is bool
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidRoleProfile(data, userId, profileType) {
+      let allowedKeys = [
+        'userId', 'profileType', 'googleEmail', 'contactEmail', 'phone',
+        'fullName', 'businessName', 'trade', 'vehicle',
+        'zoneId', 'zoneName', 'clabe', 'bio',
+        'profileCompleted', 'createdAt', 'updatedAt'
+      ];
+      return data.keys().hasAll([
+          'userId', 'profileType', 'googleEmail', 'fullName',
+          'profileCompleted', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly(allowedKeys)
+        && data.userId is string && data.userId == userId
+        && isValidAccountType(profileType)
+        && data.profileType is string && data.profileType == profileType
+        && isValidOptionalEmail(data.googleEmail)
+        && (!('contactEmail' in data) || isValidOptionalEmail(data.contactEmail))
+        && (!('phone' in data) || isValidOptionalPhone(data.phone))
+        && data.fullName is string && data.fullName.size() <= 120
+        && (!('businessName' in data) || (data.businessName is string && data.businessName.size() <= 120))
+        && (!('trade' in data) || (data.trade is string && data.trade.size() <= 40))
+        && (!('vehicle' in data) || (data.vehicle is string && data.vehicle.size() <= 40))
+        && (!('zoneId' in data) || (data.zoneId is string && data.zoneId.size() <= 40))
+        && (!('zoneName' in data) || (data.zoneName is string && data.zoneName.size() <= 80))
+        && (!('clabe' in data) || (data.clabe is string && data.clabe.size() <= 30))
+        && (!('bio' in data) || (data.bio is string && data.bio.size() <= 400))
+        && data.profileCompleted is bool
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    // Owner-only user accounts (contains private contact PII)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserAccount(request.resource.data, userId);
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserAccount(request.resource.data, userId)
+        && request.resource.data.userId == resource.data.userId
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'activeAccountType', 'googleEmail', 'displayName',
+          'contactEmail', 'phone', 'zoneId', 'zoneName',
+          'clientProfileReady', 'contractorProfileReady', 'updatedAt'
+        ]);
+      allow delete: if isValidId(userId) && isOwner(userId);
+
+      // Separated Client / Contractor / Architect profiles
+      match /profiles/{profileType} {
+        allow get, list: if isValidId(userId) && isOwner(userId);
+        allow create: if isValidId(userId)
+          && isOwner(userId)
+          && isValidRoleProfile(request.resource.data, userId, profileType);
+        allow update: if isValidId(userId)
+          && isOwner(userId)
+          && isValidRoleProfile(request.resource.data, userId, profileType)
+          && request.resource.data.userId == resource.data.userId
+          && request.resource.data.profileType == resource.data.profileType
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'googleEmail', 'contactEmail', 'phone',
+            'fullName', 'businessName', 'trade', 'vehicle',
+            'zoneId', 'zoneName', 'clabe', 'bio',
+            'profileCompleted', 'updatedAt'
+          ]);
+        allow delete: if isValidId(userId) && isOwner(userId);
+      }
+    }
+
+    // Default deny everything else
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

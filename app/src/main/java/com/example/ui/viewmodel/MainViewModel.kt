@@ -8,6 +8,14 @@ import com.example.data.model.*
 import com.example.data.repository.ConstructionRepository
 import com.example.data.repository.NetworkMonitor
 import com.example.data.repository.SeedData
+import com.example.data.remote.AccountType
+import com.example.data.remote.AiAppealVerdict
+import com.example.data.remote.AiArbiterService
+import com.example.data.remote.AiDisputeVerdict
+import com.example.data.remote.PendingProfileOnboarding
+import com.example.data.remote.RoleProfileDoc
+import com.example.data.remote.UserAccountDoc
+import com.example.data.remote.UserProfileRepository
 import com.example.util.LocalNotificationHelper
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -20,8 +28,13 @@ enum class MainTab(val label: String) {
     MAPA("Mapa"),
     OBRAS("Obras"),
     COTIZAR("Cotizar"),
-    PERFIL("Perfil"),
-    ADMIN("Admin")
+    PERFILES("Perfiles"),
+    MI_PERFIL("Mi Perfil")
+}
+
+fun tabsForRole(role: AppRole): List<MainTab> = when (role) {
+    AppRole.CLIENTE -> listOf(MainTab.MAPA, MainTab.OBRAS, MainTab.PERFILES, MainTab.MI_PERFIL)
+    AppRole.CONTRATISTA, AppRole.ARQUITECTO -> listOf(MainTab.MAPA, MainTab.OBRAS, MainTab.COTIZAR, MainTab.PERFILES, MainTab.MI_PERFIL)
 }
 
 data class MainUiState(
@@ -60,7 +73,21 @@ data class MainUiState(
         )
     ),
     val quoteClientView: Boolean = false,
-    val toastMessage: String? = null
+    val toastMessage: String? = null,
+    // Authenticated account & separated Firestore profiles
+    val userAccount: UserAccountDoc? = null,
+    val roleProfiles: Map<AccountType, RoleProfileDoc> = emptyMap(),
+    val activeAccountType: AccountType = AccountType.CLIENTE,
+    val googleEmail: String = "",
+    val isProfileSaving: Boolean = false,
+    // AI-only autonomous arbiter state (no human admin)
+    val showAiArbitrationSheet: Boolean = false,
+    val aiArbitrationProjectId: String? = null,
+    val aiArbitrationContractorId: String? = null,
+    val isAiEvaluating: Boolean = false,
+    val lastAiDisputeVerdict: AiDisputeVerdict? = null,
+    val lastAiAppealVerdict: AiAppealVerdict? = null,
+    val aiErrorMessage: String? = null
 ) {
     val selectedContractor: ContractorProfile?
         get() = contractors.firstOrNull { it.id == selectedContractorId } ?: contractors.firstOrNull()
@@ -94,12 +121,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val db = AppDatabase.getInstance(application)
     private val networkMonitor = NetworkMonitor(application)
     private val repository = ConstructionRepository(db.dao(), networkMonitor)
+    private val profileRepository = UserProfileRepository(application)
+    private val aiArbiter = AiArbiterService()
 
     private val _uiState = MutableStateFlow(MainUiState())
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
     private var hasPromptedTerms = false
     private var bannerDismissJob: Job? = null
     private var disputeTickerJob: Job? = null
+    private var accountObserverJob: Job? = null
+    private var profilesObserverJob: Job? = null
+    private var currentObservedUid: String? = null
     private val notifiedDisputeThresholds = mutableMapOf<String, MutableSet<String>>()
 
     init {
@@ -215,33 +247,126 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun switchRole(role: AppRole) {
-        val nextTab = when (role) {
-            AppRole.ADMIN -> MainTab.ADMIN
-            AppRole.ARQUITECTO -> if (_uiState.value.selectedTab == MainTab.ADMIN) MainTab.MAPA else _uiState.value.selectedTab
-            AppRole.CONTRATISTA -> if (_uiState.value.selectedTab == MainTab.ADMIN) MainTab.MAPA else _uiState.value.selectedTab
-            AppRole.CLIENTE -> if (_uiState.value.selectedTab == MainTab.ADMIN) MainTab.MAPA else _uiState.value.selectedTab
+    fun attachAuthenticatedUser(uid: String, email: String, pendingOnboarding: PendingProfileOnboarding?) {
+        if (currentObservedUid == uid && pendingOnboarding == null) return
+        currentObservedUid = uid
+        _uiState.update { it.copy(googleEmail = email) }
+
+        accountObserverJob?.cancel()
+        profilesObserverJob?.cancel()
+
+        accountObserverJob = viewModelScope.launch {
+            profileRepository.observeAccount(uid).collect { account ->
+                if (account != null) {
+                    val accountType = account.accountTypeEnum
+                    val nextRole = accountType.toAppRole()
+                    val allowedTabs = tabsForRole(nextRole)
+                    _uiState.update { current ->
+                        current.copy(
+                            userAccount = account,
+                            activeAccountType = accountType,
+                            role = nextRole,
+                            selectedZoneId = account.zoneId.ifBlank { current.selectedZoneId },
+                            selectedTab = if (current.selectedTab in allowedTabs) current.selectedTab else MainTab.MAPA
+                        )
+                    }
+                }
+            }
         }
-        val selectedProId = when (role) {
-            AppRole.ARQUITECTO -> _uiState.value.contractors.firstOrNull { it.isArchitect }?.id ?: "c_2"
-            AppRole.CONTRATISTA -> _uiState.value.contractors.firstOrNull { !it.isArchitect }?.id ?: "c_1"
-            else -> _uiState.value.selectedContractorId
+        profilesObserverJob = viewModelScope.launch {
+            profileRepository.observeProfiles(uid).collect { profiles ->
+                _uiState.update { it.copy(roleProfiles = profiles) }
+            }
         }
+
+        if (pendingOnboarding != null) {
+            viewModelScope.launch {
+                _uiState.update { it.copy(isProfileSaving = true) }
+                val nextRole = pendingOnboarding.accountType.toAppRole()
+                _uiState.update {
+                    it.copy(
+                        activeAccountType = pendingOnboarding.accountType,
+                        role = nextRole,
+                        selectedTab = MainTab.MAPA
+                    )
+                }
+                val result = profileRepository.ensureAccountAndProfile(pendingOnboarding)
+                _uiState.update {
+                    it.copy(
+                        isProfileSaving = false,
+                        toastMessage = result.exceptionOrNull()?.let { e -> "Perfil local activo · error nube: ${e.message}" }
+                            ?: "Perfil ${pendingOnboarding.accountType.shortLabel} listo"
+                    )
+                }
+            }
+        }
+    }
+
+    fun detachAuthenticatedUser() {
+        currentObservedUid = null
+        accountObserverJob?.cancel()
+        profilesObserverJob?.cancel()
         _uiState.update {
             it.copy(
-                role = role,
-                selectedTab = nextTab,
-                selectedContractorId = selectedProId
+                userAccount = null,
+                roleProfiles = emptyMap(),
+                googleEmail = "",
+                activeAccountType = AccountType.CLIENTE,
+                role = AppRole.CLIENTE,
+                selectedTab = MainTab.MAPA,
+                showAiArbitrationSheet = false
             )
         }
     }
 
+    fun switchAccountType(targetType: AccountType) {
+        val nextRole = targetType.toAppRole()
+        val selectedProId = when (nextRole) {
+            AppRole.ARQUITECTO -> _uiState.value.contractors.firstOrNull { it.isArchitect }?.id ?: "c_2"
+            AppRole.CONTRATISTA -> _uiState.value.contractors.firstOrNull { !it.isArchitect }?.id ?: "c_1"
+            else -> _uiState.value.selectedContractorId
+        }
+        val allowedTabs = tabsForRole(nextRole)
+        _uiState.update {
+            it.copy(
+                activeAccountType = targetType,
+                role = nextRole,
+                selectedContractorId = selectedProId,
+                selectedTab = if (it.selectedTab in allowedTabs) it.selectedTab else MainTab.MAPA,
+                toastMessage = "Cambiaste a perfil ${targetType.shortLabel}"
+            )
+        }
+        viewModelScope.launch {
+            profileRepository.switchActiveAccountType(targetType)
+        }
+    }
+
+    fun saveUserProfile(profile: RoleProfileDoc) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isProfileSaving = true) }
+            val result = profileRepository.saveProfile(profile)
+            _uiState.update {
+                it.copy(
+                    isProfileSaving = false,
+                    selectedZoneId = profile.zoneId.ifBlank { it.selectedZoneId },
+                    toastMessage = if (result.isSuccess) {
+                        "Perfil ${profile.typeEnum.shortLabel} guardado en la nube"
+                    } else {
+                        result.exceptionOrNull()?.message ?: "No se pudo guardar el perfil"
+                    }
+                )
+            }
+        }
+    }
+
     fun selectTab(tab: MainTab) {
-        _uiState.update { it.copy(selectedTab = tab) }
+        val allowed = tabsForRole(_uiState.value.role)
+        val safeTab = if (tab in allowed) tab else MainTab.MAPA
+        _uiState.update { it.copy(selectedTab = safeTab) }
     }
 
     fun openContractorProfile(contractorId: String) {
-        _uiState.update { it.copy(selectedContractorId = contractorId, selectedTab = MainTab.PERFIL) }
+        _uiState.update { it.copy(selectedContractorId = contractorId, selectedTab = MainTab.PERFILES) }
     }
 
     fun selectMapContractor(contractorId: String) {
@@ -318,8 +443,74 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun handleAlertAction(alert: PushAlert) {
         dismissBanner()
         viewModelScope.launch { repository.markAlertRead(alert.id) }
-        val target = if (alert.targetTabName == "ADMIN") MainTab.ADMIN else MainTab.OBRAS
-        _uiState.update { it.copy(selectedTab = target, showNotificationSheet = false) }
+        if (alert.targetTabName == "AI_ARBITER") {
+            val proj = _uiState.value.projects.firstOrNull { it.id == alert.projectId }
+                ?: _uiState.value.projects.firstOrNull { it.status == ProjectStatus.IMPAGO || it.disputeOutcome != null }
+            openAiArbitration(proj?.id, proj?.contractorId)
+            _uiState.update { it.copy(showNotificationSheet = false) }
+        } else {
+            _uiState.update { it.copy(selectedTab = MainTab.OBRAS, showNotificationSheet = false) }
+        }
+    }
+
+    fun openAiArbitration(projectId: String?, contractorId: String?) {
+        _uiState.update {
+            it.copy(
+                showAiArbitrationSheet = true,
+                aiArbitrationProjectId = projectId,
+                aiArbitrationContractorId = contractorId,
+                lastAiDisputeVerdict = null,
+                lastAiAppealVerdict = null,
+                aiErrorMessage = null
+            )
+        }
+    }
+
+    fun dismissAiArbitrationSheet() {
+        _uiState.update { it.copy(showAiArbitrationSheet = false, aiErrorMessage = null) }
+    }
+
+    fun requestAiDisputeDecision(project: ActiveProject) {
+        if (_uiState.value.isAiEvaluating) return
+        val pro = _uiState.value.contractors.firstOrNull { it.id == project.contractorId }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isAiEvaluating = true, aiErrorMessage = null, lastAiDisputeVerdict = null) }
+            val result = aiArbiter.evaluateDispute(project, pro)
+            result.onSuccess { verdict ->
+                _uiState.update { it.copy(isAiEvaluating = false, lastAiDisputeVerdict = verdict) }
+                applyAiDisputeVerdict(project.id, verdict)
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isAiEvaluating = false,
+                        aiErrorMessage = err.message ?: "Error al consultar al Árbitro IA."
+                    )
+                }
+            }
+        }
+    }
+
+    fun requestAiAppealDecision(contractor: ContractorProfile) {
+        if (_uiState.value.isAiEvaluating) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isAiEvaluating = true, aiErrorMessage = null, lastAiAppealVerdict = null) }
+            val result = aiArbiter.evaluateQuarantineAppeal(contractor)
+            result.onSuccess { verdict ->
+                _uiState.update { it.copy(isAiEvaluating = false, lastAiAppealVerdict = verdict) }
+                if (verdict.approveAppeal) {
+                    applyAiAppealApproval(contractor.id)
+                } else {
+                    showMessage("La IA mantuvo la cuarentena para ${contractor.businessName}")
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isAiEvaluating = false,
+                        aiErrorMessage = err.message ?: "Error al evaluar la apelación con IA."
+                    )
+                }
+            }
+        }
     }
 
     fun acceptPilotTerms() {
@@ -735,32 +926,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 message = "Auditoría iniciada entre ${project.clientName} y ${project.contractorName}.",
                 projectId = project.id,
                 zoneName = project.clientZoneName,
-                targetTabName = "ADMIN",
+                targetTabName = "AI_ARBITER",
                 countdownLabel = "48h 00m rest."
             )
-            showMessage("Estado Impago de Anexo — Ventana de aclaración 48 h abierta")
+            showMessage("Estado Impago de Anexo — Árbitro IA listo para dictaminar")
         }
     }
 
-    fun resolveDispute(projectId: String, outcome: DisputeOutcome) {
+    private fun applyAiDisputeVerdict(projectId: String, verdict: AiDisputeVerdict) {
         val project = _uiState.value.projects.firstOrNull { it.id == projectId } ?: return
         val pro = _uiState.value.contractors.firstOrNull { it.id == project.contractorId }
         viewModelScope.launch {
-            when (outcome) {
+            when (verdict.outcome) {
                 DisputeOutcome.CLIENT_DEFAULT_CONFIRMED -> {
                     repository.saveProject(
-                        project.copy(disputeOutcome = outcome, status = ProjectStatus.IMPAGO),
-                        "DISPUTE_CLIENT_DEFAULT",
-                        "Impago confirmado para ${project.clientName} (5★ contratista protegido)"
+                        project.copy(disputeOutcome = verdict.outcome, status = ProjectStatus.IMPAGO),
+                        "AI_DISPUTE_CLIENT_DEFAULT",
+                        "IA confirmó impago de ${project.clientName} (${verdict.confidencePct}%)"
                     )
                     repository.updateClientCashBlock(project.clientName, blocked = true, debtFlag = true)
-                    showMessage("Impago confirmado — Efectivo bloqueado y reputación del contratista protegida")
+                    showMessage("Dictamen IA aplicado: efectivo bloqueado para ${project.clientName}")
                 }
                 DisputeOutcome.CONTRACTOR_STRIKE -> {
                     repository.saveProject(
-                        project.copy(disputeOutcome = outcome, status = ProjectStatus.EN_PAUSA),
-                        "DISPUTE_PRO_STRIKE",
-                        "Auditoría detectó falta de ${project.contractorName} — Cuarentena aplicada"
+                        project.copy(disputeOutcome = verdict.outcome, status = ProjectStatus.EN_PAUSA),
+                        "AI_DISPUTE_PRO_STRIKE",
+                        "IA aplicó strike y cuarentena a ${project.contractorName}"
                     )
                     if (pro != null) {
                         val strikes = pro.strikes + 1
@@ -773,35 +964,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 suspended = nextRating < 3.5 || strikes >= 3
                             ),
                             "QUARANTINE_PRO",
-                            "${pro.businessName} entró en cuarentena"
+                            "${pro.businessName} entró en cuarentena por dictamen IA"
                         )
                     }
-                    showMessage("Strike aplicado — Contratista enviado a cuarentena")
+                    showMessage("Dictamen IA aplicado: strike y cuarentena a ${project.contractorName}")
                 }
                 DisputeOutcome.SETTLED -> {
                     val paidAnnexes = project.annexes.map { if (it.approvedByClient == true) it.copy(paid = true) else it }
                     repository.saveProject(
-                        project.copy(disputeOutcome = outcome, annexes = paidAnnexes, status = ProjectStatus.CONCLUIDO_PAGADO),
-                        "LIFT_BLOCK",
-                        "Liquidación confirmada y bloqueo levantado en ${project.title}"
+                        project.copy(disputeOutcome = verdict.outcome, annexes = paidAnnexes, status = ProjectStatus.CONCLUIDO_PAGADO),
+                        "AI_LIFT_BLOCK",
+                        "IA cerró disputa por liquidación en ${project.title}"
                     )
                     repository.updateClientCashBlock(project.clientName, blocked = false, debtFlag = false)
-                    showMessage("Liquidación confirmada — Bloqueo levantado")
+                    showMessage("Dictamen IA aplicado: disputa cerrada y bloqueo levantado")
                 }
                 DisputeOutcome.OPEN_48H -> Unit
             }
         }
     }
 
-    fun approveQuarantineAppeal(contractorId: String) {
+    private fun applyAiAppealApproval(contractorId: String) {
         val pro = _uiState.value.contractors.firstOrNull { it.id == contractorId } ?: return
         viewModelScope.launch {
             repository.saveContractor(
                 pro.copy(quarantined = false, suspended = false, rating = maxOf(pro.rating, 4.5), availability = AvailabilityStatus.DISPONIBLE),
-                "APPEAL_APPROVED",
-                "Apelación aprobada para ${pro.businessName}"
+                "AI_APPEAL_APPROVED",
+                "IA aprobó apelación de ${pro.businessName}"
             )
-            showMessage("Apelación aprobada — ${pro.businessName} vuelve al mapa principal")
+            showMessage("IA aprobó la apelación — ${pro.businessName} vuelve al mapa")
         }
     }
 
@@ -998,7 +1189,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 message = message,
                 projectId = project.id,
                 zoneName = project.clientZoneName,
-                targetTabName = "ADMIN",
+                targetTabName = "AI_ARBITER",
                 countdownLabel = label
             )
         }
@@ -1028,20 +1219,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         totalMin == 0 && notified.add("0H") -> emitPushAlert(
                             AlertCategory.DISPUTE_48H, AlertSeverity.CRITICAL,
                             "Plazo 48 h vencido · ${proj.clientZoneName}",
-                            "La ventana de aclaración finalizó para '${proj.title}'.",
-                            proj.id, proj.clientZoneName, "ADMIN", label
+                            "El Árbitro IA puede emitir dictamen final para '${proj.title}'.",
+                            proj.id, proj.clientZoneName, "AI_ARBITER", label
                         )
                         nextH < 6 && notified.add("6H") -> emitPushAlert(
                             AlertCategory.DISPUTE_48H, AlertSeverity.CRITICAL,
                             "Alerta crítica (< 6 h) · ${proj.clientZoneName}",
-                            "Quedan $label para resolver '${proj.title}'.",
-                            proj.id, proj.clientZoneName, "ADMIN", label
+                            "Quedan $label para revisión del Árbitro IA en '${proj.title}'.",
+                            proj.id, proj.clientZoneName, "AI_ARBITER", label
                         )
                         nextH <= 24 && notified.add("24H") -> emitPushAlert(
                             AlertCategory.DISPUTE_48H, AlertSeverity.WARNING,
                             "Mitad de plazo (24 h) · ${proj.clientZoneName}",
-                            "Recuerda subir evidencia fotográfica en '${proj.title}'.",
-                            proj.id, proj.clientZoneName, "ADMIN", label
+                            "Recuerda subir evidencia fotográfica para la IA en '${proj.title}'.",
+                            proj.id, proj.clientZoneName, "AI_ARBITER", label
                         )
                     }
                 }
@@ -1090,6 +1281,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         super.onCleared()
         bannerDismissJob?.cancel()
         disputeTickerJob?.cancel()
+        accountObserverJob?.cancel()
+        profilesObserverJob?.cancel()
         networkMonitor.unregister()
     }
 }

@@ -538,7 +538,7 @@ object SeedData {
             message = "Sofía Villarreal vs. Voltio Seguro: aclara el anexo de 6 salidas eléctricas antes del cierre.",
             projectId = "pr_103",
             zoneName = "Alpes",
-            targetTabName = "ADMIN",
+            targetTabName = "AI_ARBITER",
             countdownLabel = "36h 25m rest.",
             createdAtMillis = System.currentTimeMillis() - 9 * 60_000L,
             isRead = false

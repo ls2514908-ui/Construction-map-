@@ -1,0 +1,61 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Cuenta autenticada con Google que gestiona el perfil activo (Cliente o Contratista/Arquitecto) y datos privados de contacto.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "UID de Firebase Auth propietario del documento." },
+        "activeAccountType": { "type": "string", "enum": ["CLIENTE", "CONTRATISTA", "ARQUITECTO"] },
+        "googleEmail": { "type": "string", "description": "Correo de Google o empresa autenticado." },
+        "displayName": { "type": "string", "description": "Nombre visible del titular." },
+        "contactEmail": { "type": "string", "description": "Correo de contacto opcional (personal o empresa)." },
+        "phone": { "type": "string", "description": "Teléfono de contacto en México / Saltillo." },
+        "zoneId": { "type": "string", "description": "ID de zona/colonia en Saltillo." },
+        "zoneName": { "type": "string", "description": "Nombre de colonia en Saltillo." },
+        "clientProfileReady": { "type": "boolean", "description": "Indica si el perfil de Cliente está configurado." },
+        "contractorProfileReady": { "type": "boolean", "description": "Indica si el perfil de Contratista/Empresa está configurado." },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "activeAccountType", "googleEmail", "displayName", "clientProfileReady", "contractorProfileReady", "createdAt", "updatedAt"]
+    },
+    "RoleProfile": {
+      "title": "RoleProfile",
+      "description": "Perfil separado por tipo de cuenta (Cliente o Contratista/Arquitecto) con datos específicos de negocio u obra.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "UID de Firebase Auth propietario." },
+        "profileType": { "type": "string", "enum": ["CLIENTE", "CONTRATISTA", "ARQUITECTO"] },
+        "googleEmail": { "type": "string" },
+        "contactEmail": { "type": "string" },
+        "phone": { "type": "string" },
+        "fullName": { "type": "string" },
+        "businessName": { "type": "string" },
+        "trade": { "type": "string" },
+        "vehicle": { "type": "string" },
+        "zoneId": { "type": "string" },
+        "zoneName": { "type": "string" },
+        "clabe": { "type": "string" },
+        "bio": { "type": "string" },
+        "profileCompleted": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "profileType", "googleEmail", "fullName", "profileCompleted", "createdAt", "updatedAt"]
+    }
+  },
+  "auth": {
+    "providers": ["google.com"]
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "Cuenta privada y metadatos de contacto del usuario autenticado."
+    },
+    "/users/{userId}/profiles/{profileType}": {
+      "schema": { "$ref": "#/entities/RoleProfile" },
+      "description": "Perfiles separados de Cliente y Contratista/Arquitecto pertenecientes al usuario."
+    }
+  }
+}

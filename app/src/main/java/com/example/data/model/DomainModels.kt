@@ -6,8 +6,7 @@ import java.util.Locale
 enum class AppRole(val label: String, val shortLabel: String) {
     CLIENTE("App Cliente", "Cliente"),
     ARQUITECTO("App Arquitecto", "Arquitecto"),
-    CONTRATISTA("App Contratista", "Contratista"),
-    ADMIN("Reglas / Admin", "Admin")
+    CONTRATISTA("App Contratista", "Contratista")
 }
 
 enum class Trade(val label: String, val isSpecialist: Boolean = false) {
@@ -99,7 +98,7 @@ data class PushAlert(
     val message: String,
     val projectId: String? = null,
     val zoneName: String = "Saltillo",
-    val targetTabName: String = "OBRAS", // "OBRAS" or "ADMIN"
+    val targetTabName: String = "OBRAS", // "OBRAS" or "AI_ARBITER"
     val countdownLabel: String? = null,
     val createdAtMillis: Long = System.currentTimeMillis(),
     val isRead: Boolean = false,

@@ -11,7 +11,7 @@ import kotlinx.coroutines.flow.asStateFlow
 
 class NetworkMonitor(context: Context) {
     private val connectivityManager =
-        context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
 
     private val _isOnline = MutableStateFlow(checkCurrentConnectivity())
     val isOnline: StateFlow<Boolean> = _isOnline.asStateFlow()
@@ -36,19 +36,20 @@ class NetworkMonitor(context: Context) {
             val request = NetworkRequest.Builder()
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .build()
-            connectivityManager.registerNetworkCallback(request, callback)
+            connectivityManager?.registerNetworkCallback(request, callback)
         }
     }
 
     private fun checkCurrentConnectivity(): Boolean {
+        val manager = connectivityManager ?: return true
         return runCatching {
-            val active = connectivityManager.activeNetwork ?: return false
-            val caps = connectivityManager.getNetworkCapabilities(active) ?: return false
+            val active = manager.activeNetwork ?: return false
+            val caps = manager.getNetworkCapabilities(active) ?: return false
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
         }.getOrDefault(true)
     }
 
     fun unregister() {
-        runCatching { connectivityManager.unregisterNetworkCallback(callback) }
+        runCatching { connectivityManager?.unregisterNetworkCallback(callback) }
     }
 }

@@ -40,8 +40,9 @@ fun ProfileReelsScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val isProMode = state.role != AppRole.CLIENTE
     val pro = state.selectedContractor ?: state.contractors.firstOrNull()
-    var subTab by remember { mutableIntStateOf(0) } // 0 = Reels, 1 = Portafolio, 2 = Estadísticas
+    var subTab by remember(isProMode) { mutableIntStateOf(0) } // 0 = Reels, 1 = Portafolio, 2 = Estadísticas (Pro only)
     var showUploadDialog by remember { mutableStateOf(false) }
     var uploadIsReel by remember { mutableStateOf(true) }
     var uploadTitle by remember { mutableStateOf("") }
@@ -191,9 +192,15 @@ fun ProfileReelsScreen(
                     .clip(RoundedCornerShape(12.dp))
                     .border(1.dp, SubtleOutline, RoundedCornerShape(12.dp))
             ) {
-                listOf("Reels (${pro.reels.size})", "Portafolio", "Studio Stats").forEachIndexed { idx, label ->
+                val visibleSubTabs = if (isProMode) {
+                    listOf("Reels (${pro.reels.size})", "Portafolio", "Studio Stats")
+                } else {
+                    listOf("Reels (${pro.reels.size})", "Portafolio Verificado")
+                }
+                val safeSubTab = subTab.coerceIn(0, visibleSubTabs.lastIndex)
+                visibleSubTabs.forEachIndexed { idx, label ->
                     Tab(
-                        selected = subTab == idx,
+                        selected = safeSubTab == idx,
                         onClick = { subTab = idx },
                         text = {
                             Text(
@@ -208,25 +215,27 @@ fun ProfileReelsScreen(
             }
         }
 
-        when (subTab) {
+        when (if (isProMode) subTab else subTab.coerceIn(0, 1)) {
             0 -> {
-                item {
-                    OutlinedButton(
-                        onClick = {
-                            uploadIsReel = true
-                            uploadTitle = ""
-                            pickedUri = null
-                            showUploadDialog = true
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .testTag("upload_reel_button"),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Icon(Icons.Rounded.VideoLibrary, contentDescription = null)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Subir nuevo Reel / foto de obra (offline-first)")
+                if (isProMode) {
+                    item {
+                        OutlinedButton(
+                            onClick = {
+                                uploadIsReel = true
+                                uploadTitle = ""
+                                pickedUri = null
+                                showUploadDialog = true
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("upload_reel_button"),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Icon(Icons.Rounded.VideoLibrary, contentDescription = null)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Subir nuevo Reel / foto de obra (offline-first)")
+                        }
                     }
                 }
                 if (pro.reels.isEmpty()) {
@@ -244,22 +253,24 @@ fun ProfileReelsScreen(
                 }
             }
             1 -> {
-                item {
-                    OutlinedButton(
-                        onClick = {
-                            uploadIsReel = false
-                            uploadTitle = ""
-                            pickedUri = null
-                            showUploadDialog = true
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Icon(Icons.Rounded.AddPhotoAlternate, contentDescription = null)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Agregar foto de referencia al portafolio")
+                if (isProMode) {
+                    item {
+                        OutlinedButton(
+                            onClick = {
+                                uploadIsReel = false
+                                uploadTitle = ""
+                                pickedUri = null
+                                showUploadDialog = true
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Icon(Icons.Rounded.AddPhotoAlternate, contentDescription = null)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Agregar foto de referencia al portafolio")
+                        }
                     }
                 }
                 if (pro.portfolio.isEmpty()) {

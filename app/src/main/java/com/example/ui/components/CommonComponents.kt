@@ -42,9 +42,10 @@ import kotlinx.coroutines.withContext
 @Composable
 fun RoleSwitcherBar(
     currentRole: AppRole,
+    displayName: String,
     offlineStatus: OfflineStatusSummary,
     unreadAlertCount: Int,
-    onRoleSelected: (AppRole) -> Unit,
+    onProfileBadgeClick: () -> Unit,
     onSyncClick: () -> Unit,
     onContactsClick: () -> Unit,
     onNotificationsClick: () -> Unit,
@@ -180,7 +181,7 @@ fun RoleSwitcherBar(
                                     offlineStatus.isSyncing -> "Sync..."
                                     !offlineStatus.isEffectivelyOnline -> "Offline (${offlineStatus.pendingQueueCount})"
                                     offlineStatus.pendingQueueCount > 0 -> "${offlineStatus.pendingQueueCount} pend."
-                                    else -> "Room OK"
+                                    else -> "Sync OK"
                                 },
                                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                                 color = Color.White
@@ -191,40 +192,61 @@ fun RoleSwitcherBar(
             }
             Spacer(modifier = Modifier.height(6.dp))
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "ROL:",
-                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                    color = Color(0xFF9AA3AF),
-                    modifier = Modifier.padding(end = 2.dp)
-                )
-                AppRole.entries.forEach { role ->
-                    val selected = currentRole == role
-                    Surface(
-                        onClick = { onRoleSelected(role) },
-                        shape = RoundedCornerShape(8.dp),
-                        color = if (selected) CopperPrimary else GraphiteSurface,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .border(
-                                width = 1.dp,
-                                color = if (selected) CopperPrimary else Color(0xFF39424D),
-                                shape = RoundedCornerShape(8.dp)
-                            )
-                            .testTag("role_chip_${role.name.lowercase()}")
+                Surface(
+                    onClick = onProfileBadgeClick,
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (currentRole == AppRole.CLIENTE) EmeraldVerified else CopperPrimary,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("active_profile_badge")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
+                        Icon(
+                            imageVector = when (currentRole) {
+                                AppRole.CLIENTE -> Icons.Rounded.HomeWork
+                                AppRole.CONTRATISTA -> Icons.Rounded.Engineering
+                                AppRole.ARQUITECTO -> Icons.Rounded.Architecture
+                            },
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(14.dp)
+                        )
                         Text(
-                            text = role.shortLabel,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (selected) Color.White else Color(0xFFD0D5DC),
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            text = if (displayName.isNotBlank()) {
+                                "${currentRole.shortLabel} · $displayName"
+                            } else {
+                                "Perfil ${currentRole.shortLabel}"
+                            },
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        tint = AmberHighlight,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = "Árbitro IA",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = Color(0xFFD0D5DC)
+                    )
                 }
             }
         }
