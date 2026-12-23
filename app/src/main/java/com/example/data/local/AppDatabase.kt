@@ -27,16 +27,30 @@ abstract class AppDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: AppDatabase? = null
 
+        @Volatile
+        internal var dbNameOverrideForTesting: String? = null
+
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
+                val dbName = dbNameOverrideForTesting ?: "construction_map_saltillo.db"
                 val instance = Room.databaseBuilder(
                     context.applicationContext,
                     AppDatabase::class.java,
-                    "construction_map_saltillo.db"
+                    dbName
                 ).fallbackToDestructiveMigration(dropAllTables = true)
                     .build()
                 INSTANCE = instance
                 instance
+            }
+        }
+
+        internal fun closeAndClearForTesting() {
+            synchronized(this) {
+                try {
+                    INSTANCE?.close()
+                } catch (_: Throwable) {
+                }
+                INSTANCE = null
             }
         }
     }

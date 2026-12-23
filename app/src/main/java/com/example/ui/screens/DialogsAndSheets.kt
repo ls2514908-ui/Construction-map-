@@ -315,10 +315,11 @@ fun ScheduleVisitDialog(
     distanceKm: Double,
     initialUrgent: Boolean,
     cashBlocked: Boolean,
-    onConfirm: (isUrgent2h: Boolean, method: VisitPaymentMethod, title: String, receiptUri: String?) -> Unit,
+    onConfirm: (isUrgent2h: Boolean, method: VisitPaymentMethod, title: String, receiptUri: String?, isRefundableIfHired: Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
     var urgent by remember { mutableStateOf(initialUrgent) }
+    var isRefundable by remember { mutableStateOf(true) }
     var method by remember {
         mutableStateOf(if (cashBlocked) VisitPaymentMethod.TRANSFERENCIA_PREVIA else VisitPaymentMethod.TRANSFERENCIA_PREVIA)
     }
@@ -329,7 +330,14 @@ fun ScheduleVisitDialog(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri -> if (uri != null) receiptUri = uri.toString() }
 
-    val fee = calculateVisitFee(contractor.vehicle, distanceKm, contractor.isArchitect, clientZone.isForeign, urgent)
+    val breakdown = calculateVisitBreakdown(
+        vehicle = contractor.vehicle,
+        distanceKm = distanceKm,
+        isArchitect = contractor.isArchitect,
+        isForeign = clientZone.isForeign,
+        isUrgent2h = urgent,
+        blocks30Min = 0
+    )
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -348,6 +356,10 @@ fun ScheduleVisitDialog(
                     style = MaterialTheme.typography.bodySmall,
                     color = GraphiteMuted
                 )
+                com.example.ui.components.VisitBreakdownRows(
+                    breakdown = breakdown,
+                    vehicleLabel = contractor.vehicle.shortLabel
+                )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -356,7 +368,28 @@ fun ScheduleVisitDialog(
                     Text("Urgencia 2 h (+$180 MXN)", style = MaterialTheme.typography.bodySmall)
                     Switch(checked = urgent, onCheckedChange = { urgent = it })
                 }
-                Text("Total Visita (100% bonificable): ${formatMxn(fee)}", style = MaterialTheme.typography.titleMedium, color = EmeraldVerified)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Bonificable si contrata: ${if (isRefundable) "SÍ (100%)" else "NO"}",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                        Text(
+                            "Si rechaza la cotización, la visita queda cobrada sin reembolso.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = GraphiteMuted
+                        )
+                    }
+                    Switch(
+                        checked = isRefundable,
+                        onCheckedChange = { isRefundable = it },
+                        modifier = Modifier.testTag("schedule_bonus_toggle")
+                    )
+                }
                 Text("Pago directo (cero custodia):", style = MaterialTheme.typography.labelMedium)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     FilterChip(
@@ -383,7 +416,7 @@ fun ScheduleVisitDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onConfirm(urgent, method, title, receiptUri) },
+                onClick = { onConfirm(urgent, method, title, receiptUri, isRefundable) },
                 colors = ButtonDefaults.buttonColors(containerColor = CopperPrimary),
                 modifier = Modifier.testTag("confirm_schedule_visit_button")
             ) {

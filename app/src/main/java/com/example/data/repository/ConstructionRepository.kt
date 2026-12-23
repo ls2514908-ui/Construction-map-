@@ -193,6 +193,28 @@ class ConstructionRepository(
         }
     }
 
+    suspend fun reportClientNoShowReputation(clientName: String, penaltyStars: Double = 0.5): ClientContact? {
+        val current = dao.observeClientContacts().first()
+        val match = current.firstOrNull { it.name.equals(clientName, ignoreCase = true) } ?: return null
+        val updated = match.copy(
+            reputation = (match.reputation - penaltyStars).coerceAtLeast(1.0),
+            cashBlocked = true,
+            debtFlag = true
+        )
+        dao.upsertClientContact(updated)
+        dao.enqueueSync(
+            SyncQueueEntity(
+                operationType = "CLIENT_NOSHOW",
+                entityType = "CONTACTO",
+                entityId = match.id,
+                summary = "Reporte 'No se presentó / Sin pago' en reputación de $clientName (${String.format("%.1f", updated.reputation)}★)",
+                createdAtMillis = System.currentTimeMillis()
+            )
+        )
+        tryAutoSync()
+        return updated.toDomain()
+    }
+
     suspend fun applyInflationAdjustment(percentIncrease: Double): Boolean {
         if (percentIncrease <= 0.0) return false
         val current = dao.observeTabulador().first()
@@ -287,6 +309,282 @@ class ConstructionRepository(
         return dao.getMetaValue("${KEY_LOCAL_PROFILE_PREFIX}$accountTypeName")
     }
 
+    suspend fun saveProjectRating(rating: ClientProjectRating) {
+        val json = JSONObject().apply {
+            put("projectId", rating.projectId)
+            put("stars", rating.stars.coerceIn(1, 5))
+            put("comment", rating.comment)
+            put("createdAtMillis", rating.createdAtMillis)
+        }.toString()
+        dao.upsertMeta(AppMetaEntity("${KEY_PROJECT_RATING_PREFIX}${rating.projectId}", json))
+    }
+
+    fun decodeProjectRatings(meta: Map<String, String>): Map<String, ClientProjectRating> {
+        val result = mutableMapOf<String, ClientProjectRating>()
+        meta.forEach { (key, value) ->
+            if (key.startsWith(KEY_PROJECT_RATING_PREFIX)) {
+                runCatching {
+                    val obj = JSONObject(value)
+                    val projectId = obj.optString("projectId").ifBlank {
+                        key.removePrefix(KEY_PROJECT_RATING_PREFIX)
+                    }
+                    result[projectId] = ClientProjectRating(
+                        projectId = projectId,
+                        stars = obj.optInt("stars", 5).coerceIn(1, 5),
+                        comment = obj.optString("comment", ""),
+                        createdAtMillis = obj.optLong("createdAtMillis", System.currentTimeMillis())
+                    )
+                }
+            }
+        }
+        return result
+    }
+
+    suspend fun saveVisitMeter(meter: VisitMeterState) {
+        val json = JSONObject().apply {
+            put("projectId", meter.projectId)
+            put("verificationPin", meter.verificationPin)
+            put("pinVerifiedAtMillis", meter.pinVerifiedAtMillis ?: JSONObject.NULL)
+            put("timerRunning", meter.timerRunning)
+            put("accumulatedSeconds", meter.accumulatedSeconds)
+            put("lastStartedAtMillis", meter.lastStartedAtMillis ?: JSONObject.NULL)
+            put("extra30MinBlocksOverride", meter.extra30MinBlocksOverride)
+            put("isRefundableIfHired", meter.isRefundableIfHired)
+            put("quoteDecision", meter.quoteDecision.name)
+            put("noShowReported", meter.noShowReported)
+            put("updatedAtMillis", meter.updatedAtMillis)
+        }.toString()
+        dao.upsertMeta(AppMetaEntity("${KEY_VISIT_METER_PREFIX}${meter.projectId}", json))
+    }
+
+    fun decodeVisitMeters(meta: Map<String, String>): Map<String, VisitMeterState> {
+        val result = mutableMapOf<String, VisitMeterState>()
+        meta.forEach { (key, value) ->
+            if (key.startsWith(KEY_VISIT_METER_PREFIX)) {
+                runCatching {
+                    val obj = JSONObject(value)
+                    val projectId = obj.optString("projectId").ifBlank {
+                        key.removePrefix(KEY_VISIT_METER_PREFIX)
+                    }
+                    val pinVerified = if (obj.isNull("pinVerifiedAtMillis")) null else obj.optLong("pinVerifiedAtMillis")
+                    val lastStarted = if (obj.isNull("lastStartedAtMillis")) null else obj.optLong("lastStartedAtMillis")
+                    result[projectId] = VisitMeterState(
+                        projectId = projectId,
+                        verificationPin = obj.optString("verificationPin").ifBlank { generateVisitPin(projectId) },
+                        pinVerifiedAtMillis = pinVerified,
+                        timerRunning = obj.optBoolean("timerRunning", false),
+                        accumulatedSeconds = obj.optLong("accumulatedSeconds", 0L),
+                        lastStartedAtMillis = lastStarted,
+                        extra30MinBlocksOverride = obj.optInt("extra30MinBlocksOverride", 0),
+                        isRefundableIfHired = obj.optBoolean("isRefundableIfHired", true),
+                        quoteDecision = runCatching { QuoteDecision.valueOf(obj.optString("quoteDecision", "PENDIENTE")) }
+                            .getOrDefault(QuoteDecision.PENDIENTE),
+                        noShowReported = obj.optBoolean("noShowReported", false),
+                        updatedAtMillis = obj.optLong("updatedAtMillis", System.currentTimeMillis())
+                    )
+                }
+            }
+        }
+        return result
+    }
+
+    suspend fun savePaymentProtection(payment: PaymentProtectionState) {
+        val json = JSONObject().apply {
+            put("projectId", payment.projectId)
+            put("method", payment.method.name)
+            put("clientCashDelivered", payment.clientCashDelivered)
+            put("clientCashDeliveredAtMillis", payment.clientCashDeliveredAtMillis ?: JSONObject.NULL)
+            put("proCashReceived", payment.proCashReceived)
+            put("proCashReceivedAtMillis", payment.proCashReceivedAtMillis ?: JSONObject.NULL)
+            put("receiptFolio", payment.receiptFolio ?: JSONObject.NULL)
+            put("receiptAmountMxn", payment.receiptAmountMxn ?: JSONObject.NULL)
+            put("receiptTimestampMillis", payment.receiptTimestampMillis ?: JSONObject.NULL)
+            put("receiptGpsLabel", payment.receiptGpsLabel ?: JSONObject.NULL)
+            put("transferProofUri", payment.transferProofUri ?: JSONObject.NULL)
+            put("transferAmountMxn", payment.transferAmountMxn ?: JSONObject.NULL)
+            put("transferReference", payment.transferReference)
+            put("transferStatus", payment.transferStatus.name)
+            put("transferMismatchWarning", payment.transferMismatchWarning ?: JSONObject.NULL)
+            put("transferSentAtMillis", payment.transferSentAtMillis ?: JSONObject.NULL)
+            put("updatedAtMillis", payment.updatedAtMillis)
+        }.toString()
+        dao.upsertMeta(AppMetaEntity("${KEY_PAYMENT_PROTECTION_PREFIX}${payment.projectId}", json))
+    }
+
+    fun decodePaymentProtections(meta: Map<String, String>): Map<String, PaymentProtectionState> {
+        val result = mutableMapOf<String, PaymentProtectionState>()
+        meta.forEach { (key, value) ->
+            if (key.startsWith(KEY_PAYMENT_PROTECTION_PREFIX)) {
+                runCatching {
+                    val obj = JSONObject(value)
+                    val projectId = obj.optString("projectId").ifBlank {
+                        key.removePrefix(KEY_PAYMENT_PROTECTION_PREFIX)
+                    }
+                    result[projectId] = PaymentProtectionState(
+                        projectId = projectId,
+                        method = runCatching { VisitPaymentMethod.valueOf(obj.optString("method")) }
+                            .getOrDefault(VisitPaymentMethod.EFECTIVO_AL_LLEGAR),
+                        clientCashDelivered = obj.optBoolean("clientCashDelivered", false),
+                        clientCashDeliveredAtMillis = if (obj.isNull("clientCashDeliveredAtMillis")) null else obj.optLong("clientCashDeliveredAtMillis"),
+                        proCashReceived = obj.optBoolean("proCashReceived", false),
+                        proCashReceivedAtMillis = if (obj.isNull("proCashReceivedAtMillis")) null else obj.optLong("proCashReceivedAtMillis"),
+                        receiptFolio = if (obj.isNull("receiptFolio")) null else obj.optString("receiptFolio").takeIf { it.isNotBlank() },
+                        receiptAmountMxn = if (obj.isNull("receiptAmountMxn")) null else obj.optDouble("receiptAmountMxn"),
+                        receiptTimestampMillis = if (obj.isNull("receiptTimestampMillis")) null else obj.optLong("receiptTimestampMillis"),
+                        receiptGpsLabel = if (obj.isNull("receiptGpsLabel")) null else obj.optString("receiptGpsLabel").takeIf { it.isNotBlank() },
+                        transferProofUri = if (obj.isNull("transferProofUri")) null else obj.optString("transferProofUri").takeIf { it.isNotBlank() },
+                        transferAmountMxn = if (obj.isNull("transferAmountMxn")) null else obj.optDouble("transferAmountMxn"),
+                        transferReference = obj.optString("transferReference", ""),
+                        transferStatus = runCatching { TransferStatus.valueOf(obj.optString("transferStatus")) }
+                            .getOrDefault(TransferStatus.SIN_COMPROBANTE),
+                        transferMismatchWarning = if (obj.isNull("transferMismatchWarning")) null else obj.optString("transferMismatchWarning").takeIf { it.isNotBlank() },
+                        transferSentAtMillis = if (obj.isNull("transferSentAtMillis")) null else obj.optLong("transferSentAtMillis"),
+                        updatedAtMillis = obj.optLong("updatedAtMillis", System.currentTimeMillis())
+                    )
+                }
+            }
+        }
+        return result
+    }
+
+    suspend fun saveQuoteDraft(draft: QuoteDraft) {
+        val linesArray = JSONArray().apply {
+            draft.lines.forEach { line ->
+                put(JSONObject().apply {
+                    put("id", line.id)
+                    put("tabuladorId", line.tabuladorId)
+                    put("concept", line.concept)
+                    put("unit", line.unit)
+                    put("floorPriceMxn", line.floorPriceMxn)
+                    put("enteredLaborPriceMxn", line.enteredLaborPriceMxn)
+                    put("quantity", line.quantity)
+                    put("materialBrand", line.materialBrand)
+                    put("materialUnitCost", line.materialUnitCost)
+                    put("deliveryChecked", line.deliveryChecked)
+                    put("finalEvidencePhotoUri", line.finalEvidencePhotoUri ?: JSONObject.NULL)
+                    put("deliveryNote", line.deliveryNote)
+                })
+            }
+        }
+        val logsArray = JSONArray().apply {
+            draft.dailyLogs.forEach { entry ->
+                put(JSONObject().apply {
+                    put("id", entry.id)
+                    put("dateLabel", entry.dateLabel)
+                    put("progressPct", entry.progressPct)
+                    put("photoUri", entry.photoUri ?: JSONObject.NULL)
+                    put("note", entry.note)
+                })
+            }
+        }
+        val json = JSONObject().apply {
+            put("projectTitle", draft.projectTitle)
+            put("clientName", draft.clientName)
+            put("zoneName", draft.zoneName)
+            put("lines", linesArray)
+            put("regime", draft.regime.name)
+            put("payrollLoadPct", draft.payrollLoadPct)
+            put("wastePct", draft.wastePct)
+            put("hourEfficiencyPct", draft.hourEfficiencyPct)
+            put("chargeMode", draft.chargeMode.name)
+            put("crewPlanned", draft.crewPlanned)
+            put("crewCheckedIn", draft.crewCheckedIn)
+            put("heavyMachineryCost", draft.heavyMachineryCost)
+            put("heavyMachineryEvidenceUri", draft.heavyMachineryEvidenceUri ?: JSONObject.NULL)
+            put("indirectPct", draft.indirectPct)
+            put("contingencyPct", draft.contingencyPct)
+            put("profitPct", draft.profitPct)
+            put("includeIva", draft.includeIva)
+            put("visitCreditMxn", draft.visitCreditMxn)
+            put("approvalStatus", draft.approvalStatus.name)
+            put("approvalUpdatedAtMillis", draft.approvalUpdatedAtMillis)
+            put("rejectionReason", draft.rejectionReason)
+            put("updatedAtMillis", draft.updatedAtMillis)
+            put("beforePhotoUri", draft.beforePhotoUri ?: JSONObject.NULL)
+            put("proposalPhotoUri", draft.proposalPhotoUri ?: JSONObject.NULL)
+            put("beforeLabel", draft.beforeLabel)
+            put("proposalLabel", draft.proposalLabel)
+            put("validityDays", draft.validityDays)
+            put("dailyLogs", logsArray)
+        }.toString()
+        dao.upsertMeta(AppMetaEntity(KEY_QUOTE_DRAFT, json))
+    }
+
+    fun decodeQuoteDraft(meta: Map<String, String>): QuoteDraft? {
+        val raw = meta[KEY_QUOTE_DRAFT] ?: return null
+        return runCatching {
+            val obj = JSONObject(raw)
+            val linesArr = obj.optJSONArray("lines") ?: JSONArray()
+            val lines = buildList {
+                for (i in 0 until linesArr.length()) {
+                    val l = linesArr.optJSONObject(i) ?: continue
+                    add(
+                        QuoteLineItem(
+                            id = l.optString("id", "ql_$i"),
+                            tabuladorId = l.optString("tabuladorId", ""),
+                            concept = l.optString("concept", ""),
+                            unit = l.optString("unit", "m²"),
+                            floorPriceMxn = l.optDouble("floorPriceMxn", 0.0),
+                            enteredLaborPriceMxn = l.optDouble("enteredLaborPriceMxn", 0.0),
+                            quantity = l.optDouble("quantity", 1.0).coerceAtLeast(1.0),
+                            materialBrand = l.optString("materialBrand", ""),
+                            materialUnitCost = l.optDouble("materialUnitCost", 0.0),
+                            deliveryChecked = l.optBoolean("deliveryChecked", false),
+                            finalEvidencePhotoUri = if (l.isNull("finalEvidencePhotoUri")) null else l.optString("finalEvidencePhotoUri").takeIf { it.isNotBlank() },
+                            deliveryNote = l.optString("deliveryNote", "")
+                        )
+                    )
+                }
+            }
+            val logsArr = obj.optJSONArray("dailyLogs") ?: JSONArray()
+            val dailyLogs = buildList {
+                for (i in 0 until logsArr.length()) {
+                    val e = logsArr.optJSONObject(i) ?: continue
+                    add(
+                        DailySiteLogEntry(
+                            id = e.optString("id", "log_$i"),
+                            dateLabel = e.optString("dateLabel", ""),
+                            progressPct = e.optInt("progressPct", 0).coerceIn(0, 100),
+                            photoUri = if (e.isNull("photoUri")) null else e.optString("photoUri").takeIf { it.isNotBlank() },
+                            note = e.optString("note", "")
+                        )
+                    )
+                }
+            }
+            QuoteDraft(
+                projectTitle = obj.optString("projectTitle", "Remodelación muro y fachada"),
+                clientName = obj.optString("clientName", "Mariana Garza"),
+                zoneName = obj.optString("zoneName", "San Patricio"),
+                lines = lines,
+                regime = runCatching { LaborRegime.valueOf(obj.optString("regime")) }.getOrDefault(LaborRegime.DESTAJO),
+                payrollLoadPct = obj.optDouble("payrollLoadPct", 24.0),
+                wastePct = obj.optDouble("wastePct", 8.0),
+                hourEfficiencyPct = obj.optDouble("hourEfficiencyPct", 80.0),
+                chargeMode = runCatching { ChargeMode.valueOf(obj.optString("chargeMode")) }.getOrDefault(ChargeMode.UNITARIO),
+                crewPlanned = obj.optInt("crewPlanned", 2),
+                crewCheckedIn = obj.optInt("crewCheckedIn", 2),
+                heavyMachineryCost = obj.optDouble("heavyMachineryCost", 0.0),
+                heavyMachineryEvidenceUri = if (obj.isNull("heavyMachineryEvidenceUri")) null else obj.optString("heavyMachineryEvidenceUri").takeIf { it.isNotBlank() },
+                indirectPct = obj.optDouble("indirectPct", 10.0),
+                contingencyPct = obj.optDouble("contingencyPct", 5.0),
+                profitPct = obj.optDouble("profitPct", 28.0),
+                includeIva = obj.optBoolean("includeIva", false),
+                visitCreditMxn = obj.optDouble("visitCreditMxn", 290.0),
+                approvalStatus = runCatching { QuoteApprovalStatus.valueOf(obj.optString("approvalStatus")) }
+                    .getOrDefault(QuoteApprovalStatus.PENDIENTE),
+                approvalUpdatedAtMillis = obj.optLong("approvalUpdatedAtMillis", 0L),
+                rejectionReason = obj.optString("rejectionReason", ""),
+                updatedAtMillis = obj.optLong("updatedAtMillis", 0L),
+                beforePhotoUri = if (obj.isNull("beforePhotoUri")) null else obj.optString("beforePhotoUri").takeIf { it.isNotBlank() },
+                proposalPhotoUri = if (obj.isNull("proposalPhotoUri")) null else obj.optString("proposalPhotoUri").takeIf { it.isNotBlank() },
+                beforeLabel = obj.optString("beforeLabel", "Estado actual del sitio"),
+                proposalLabel = obj.optString("proposalLabel", "Propuesta técnica"),
+                validityDays = obj.optInt("validityDays", 15).coerceIn(1, 90),
+                dailyLogs = dailyLogs
+            )
+        }.getOrNull()
+    }
+
     suspend fun syncPendingChanges(): Boolean {
         val simOffline = dao.getMetaValue(KEY_SIMULATED_OFFLINE)?.toBoolean() ?: false
         if (!networkMonitor.isOnline.value || simOffline) return false
@@ -311,6 +609,10 @@ class ConstructionRepository(
         const val KEY_MAP_VERSION = "map_cache_version"
         const val KEY_OS_NOTIF_ENABLED = "os_notifications_enabled"
         const val KEY_LOCAL_PROFILE_PREFIX = "local_profile_"
+        const val KEY_PROJECT_RATING_PREFIX = "project_rating_"
+        const val KEY_VISIT_METER_PREFIX = "visit_meter_"
+        const val KEY_PAYMENT_PROTECTION_PREFIX = "payment_protection_"
+        const val KEY_QUOTE_DRAFT = "quote_draft_state"
     }
 }
 

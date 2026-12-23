@@ -179,6 +179,13 @@ fun ConstructionMapApp(
     var visitDialogTarget by remember { mutableStateOf<Pair<ContractorProfile, Boolean>?>(null) }
     var annexDialogProject by remember { mutableStateOf<ActiveProject?>(null) }
 
+    LaunchedEffect(state.role) {
+        if (state.role == AppRole.CLIENTE) {
+            visitDialogTarget = null
+            annexDialogProject = null
+        }
+    }
+
     val visibleTabs = remember(state.role) { tabsForRole(state.role) }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -317,7 +324,15 @@ fun ConstructionMapApp(
                     onSelectZone = vm::setSelectedZone,
                     onSelectContractor = vm::selectMapContractor,
                     onOpenProfile = vm::openContractorProfile,
-                    onScheduleVisitClick = { pro, urgent -> visitDialogTarget = pro to urgent },
+                    onScheduleVisitClick = { pro, urgent ->
+                        if (state.role != AppRole.CLIENTE) {
+                            visitDialogTarget = pro to urgent
+                        } else {
+                            vm.showMessage("Acción bloqueada: solo Contratista o Arquitecto puede agendar visitas.")
+                        }
+                    },
+                    onRequestService = vm::requestService,
+                    onWhatsappClick = { pro -> vm.incrementWhatsappClick(pro.id) },
                     onUpdateProAvailability = vm::updateProAvailability,
                     onUpdateProVehicle = vm::updateProVehicle,
                     onUpdateProZone = vm::updateProZone,
@@ -330,46 +345,65 @@ fun ConstructionMapApp(
                     onRegisterGps = vm::registerGpsArrival,
                     onReportVisitUnpaid = vm::reportVisitUnpaid,
                     onReportNoShow = vm::reportContractorNoShow,
-                    onOpenAnnexModal = { annexDialogProject = it },
+                    onOpenAnnexModal = { proj ->
+                        if (state.role != AppRole.CLIENTE) {
+                            annexDialogProject = proj
+                        } else {
+                            vm.showMessage("Acción bloqueada: solo Contratista o Arquitecto puede agregar anexos.")
+                        }
+                    },
                     onRespondAnnex = vm::respondToAnnex,
                     onMarkAnnexPaid = vm::markAnnexPaid,
                     onOpenDispute = vm::openAnnexDispute,
                     onOpenAiArbiter = { proj -> vm.openAiArbitration(proj.id, proj.contractorId) },
                     onConfirmBilateral = vm::confirmBilateralClose,
-                    onMessage = vm::showMessage
+                    onMessage = vm::showMessage,
+                    onConfirmPayment = vm::confirmClientPayment,
+                    onSubmitRating = vm::submitClientRating,
+                    onOpenDisputeWithNote = vm::openProjectDispute,
+                    onVerifyVisitPin = vm::verifyVisitPinAndStartTimer,
+                    onToggleVisitTimer = vm::toggleVisitTimerRunning,
+                    onAddVisit30MinBlock = vm::addVisitHalfHourBlock,
+                    onToggleVisitBonus = vm::toggleVisitBonusRefundable,
+                    onSetVisitQuoteDecision = vm::setVisitQuoteDecision,
+                    onClientCashDelivered = vm::confirmClientCashDelivered,
+                    onProCashReceived = vm::confirmProCashReceived,
+                    onSubmitTransferProof = vm::submitTransferProof,
+                    onOpenDisputeWithEvidence = vm::openProjectDisputeWithEvidence,
+                    onApproveQuote = vm::approveCurrentQuote,
+                    onRejectQuote = vm::rejectCurrentQuote
                 )
                 MainTab.COTIZAR -> {
-                    if (state.role != AppRole.CLIENTE) {
-                        QuoterScreen(
-                            state = state,
-                            onUpdateDraft = vm::updateQuoteDraft,
-                            onToggleClientView = vm::toggleQuoteClientView,
-                            onAddLine = vm::addQuoteLineFromTabulador,
-                            onRemoveLine = vm::removeQuoteLine,
-                            onSaveQuote = vm::saveQuoteAsProject,
-                            onMessage = vm::showMessage
-                        )
-                    } else {
-                        MapHomeScreen(
-                            state = state,
-                            onTradeFilter = vm::setTradeFilter,
-                            onToggleHighRated = vm::toggleHighRatedFilter,
-                            onSelectZone = vm::setSelectedZone,
-                            onSelectContractor = vm::selectMapContractor,
-                            onOpenProfile = vm::openContractorProfile,
-                            onScheduleVisitClick = { pro, urgent -> visitDialogTarget = pro to urgent },
-                            onUpdateProAvailability = vm::updateProAvailability,
-                            onUpdateProVehicle = vm::updateProVehicle,
-                            onUpdateProZone = vm::updateProZone,
-                            computeDistanceKm = vm::computeRouteDistanceKm
-                        )
-                    }
+                    QuoterScreen(
+                        state = state,
+                        onUpdateDraft = vm::updateQuoteDraft,
+                        onToggleClientView = vm::toggleQuoteClientView,
+                        onAddLine = vm::addQuoteLineFromTabulador,
+                        onRemoveLine = vm::removeQuoteLine,
+                        onSaveQuote = vm::saveQuoteAsProject,
+                        onMessage = vm::showMessage,
+                        onToggleDeliveryCheck = vm::toggleLineDeliveryChecked,
+                        onAttachDeliveryPhoto = vm::attachLineDeliveryPhoto,
+                        onUpdateDeliveryNote = vm::updateLineDeliveryNote,
+                        onAttachComparisonPhoto = vm::attachQuoteComparisonPhoto,
+                        onAddDailyLog = vm::addDailySiteLog,
+                        onRemoveDailyLog = vm::removeDailySiteLog,
+                        onApproveQuote = vm::approveCurrentQuote,
+                        onRejectQuote = vm::rejectCurrentQuote
+                    )
                 }
                 MainTab.PERFILES -> ProfileReelsScreen(
                     state = state,
                     onSelectContractor = vm::selectMapContractor,
                     onWhatsappClick = vm::incrementWhatsappClick,
-                    onScheduleVisit = { pro -> visitDialogTarget = pro to false },
+                    onScheduleVisit = { pro ->
+                        if (state.role != AppRole.CLIENTE) {
+                            visitDialogTarget = pro to false
+                        } else {
+                            vm.showMessage("Acción bloqueada: solo Contratista o Arquitecto puede agendar citas.")
+                        }
+                    },
+                    onRequestService = vm::requestService,
                     onPublishMediaPost = vm::publishUserMediaPost,
                     onDeleteMediaPost = vm::deleteUserMediaPost,
                     onClearMediaErrors = vm::clearMediaErrors
@@ -506,9 +540,9 @@ fun ConstructionMapApp(
         )
     }
 
-    // Schedule Visit Dialog
+    // Schedule Visit Dialog (Pro-only guard)
     val visitTarget = visitDialogTarget
-    if (visitTarget != null) {
+    if (visitTarget != null && state.role != AppRole.CLIENTE) {
         val (pro, urgentInit) = visitTarget
         val zone = state.zones.firstOrNull { it.id == state.selectedZoneId } ?: state.zones.firstOrNull()
         if (zone != null) {
@@ -519,8 +553,8 @@ fun ConstructionMapApp(
                 distanceKm = dist,
                 initialUrgent = urgentInit,
                 cashBlocked = state.activeClientContact?.cashBlocked == true,
-                onConfirm = { urgent, method, title, uri ->
-                    vm.scheduleVisit(pro, zone.id, urgent, method, title, uri)
+                onConfirm = { urgent, method, title, uri, refundable ->
+                    vm.scheduleVisit(pro, zone.id, urgent, method, title, uri, refundable)
                     visitDialogTarget = null
                 },
                 onDismiss = { visitDialogTarget = null }
@@ -528,9 +562,9 @@ fun ConstructionMapApp(
         }
     }
 
-    // Add Scope Change Annex Dialog
+    // Add Scope Change Annex Dialog (Pro-only guard)
     val annexProj = annexDialogProject
-    if (annexProj != null) {
+    if (annexProj != null && state.role != AppRole.CLIENTE) {
         AddScopeAnnexDialog(
             project = annexProj,
             tabulador = state.tabulador,

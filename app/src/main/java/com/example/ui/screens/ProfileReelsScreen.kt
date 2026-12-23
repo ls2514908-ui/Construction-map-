@@ -35,6 +35,7 @@ fun ProfileReelsScreen(
     onSelectContractor: (String) -> Unit,
     onWhatsappClick: (String) -> Unit,
     onScheduleVisit: (ContractorProfile) -> Unit,
+    onRequestService: (ContractorProfile, String) -> Unit = { _, _ -> },
     onPublishMediaPost: (MediaPostType, String, String, String, Boolean, (Boolean) -> Unit) -> Unit,
     onDeleteMediaPost: (UserMediaPost) -> Unit,
     onClearMediaErrors: () -> Unit,
@@ -189,18 +190,41 @@ fun ProfileReelsScreen(
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("WhatsApp Directo", maxLines = 1)
                     }
-                    Button(
-                        onClick = { onScheduleVisit(pro) },
-                        colors = ButtonDefaults.buttonColors(containerColor = CopperPrimary),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 50.dp)
-                            .testTag("profile_schedule_button")
-                    ) {
-                        Icon(Icons.Rounded.Event, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Agendar Cita", maxLines = 1)
+                    if (isProMode) {
+                        Button(
+                            onClick = { onScheduleVisit(pro) },
+                            colors = ButtonDefaults.buttonColors(containerColor = CopperPrimary),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 50.dp)
+                                .testTag("profile_schedule_button")
+                        ) {
+                            Icon(Icons.Rounded.Event, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Agendar Cita", maxLines = 1)
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = {
+                                onRequestService(pro, state.selectedZoneId)
+                                openWhatsApp(
+                                    context,
+                                    pro.whatsappDigits,
+                                    "Hola ${pro.ownerName}, quiero solicitar un servicio de ${pro.trade.label} en Saltillo desde Construction Map."
+                                )
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = CopperDark),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 50.dp)
+                                .testTag("profile_request_service_button")
+                        ) {
+                            Icon(Icons.Rounded.Build, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Solicitar servicio", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
                     }
                 }
             }

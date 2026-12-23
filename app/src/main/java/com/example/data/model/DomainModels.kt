@@ -1,5 +1,6 @@
 package com.example.data.model
 
+import java.security.MessageDigest
 import java.text.NumberFormat
 import java.util.Locale
 
@@ -30,11 +31,12 @@ enum class VehicleType(
     val shortLabel: String,
     val baseFee: Double,
     val perKmRate: Double,
-    val foreignFee: Double
+    val foreignFee: Double,
+    val halfHourRate: Double
 ) {
-    MOTO_COMPACTO("Moto / Auto compacto", "Moto / Auto", 80.0, 8.0, 70.0),
-    PICKUP_VAN("Pickup / Van", "Pickup / Van", 150.0, 14.0, 120.0),
-    CAMION_REMOLQUE("Camión / Remolque", "Camión", 320.0, 24.0, 250.0)
+    MOTO_COMPACTO("Moto / Auto compacto", "Moto / Auto", 80.0, 8.0, 70.0, 120.0),
+    PICKUP_VAN("Pickup 4 / 6 cil", "Pickup 4/6 cil", 150.0, 14.0, 120.0, 160.0),
+    CAMION_REMOLQUE("Pickup V8 / Carga", "Pickup V8", 240.0, 22.0, 180.0, 220.0)
 }
 
 enum class LaborRegime(val label: String, val description: String) {
@@ -314,6 +316,49 @@ data class ActiveProject(
 
     val hasUnpaidApprovedAnnex: Boolean
         get() = annexes.any { it.approvedByClient == true && !it.paid }
+
+    val isCloseFrozenByDispute: Boolean
+        get() = disputeOutcome == DisputeOutcome.OPEN_48H || status == ProjectStatus.IMPAGO
+
+    val quoteLineItemsCountLabel: String
+        get() = if (annexes.isEmpty()) "1 partida base"
+        else "1 base + ${annexes.size} anexo${if (annexes.size == 1) "" else "s"}"
+}
+
+data class ClientProjectRating(
+    val projectId: String,
+    val stars: Int,
+    val comment: String = "",
+    val createdAtMillis: Long = System.currentTimeMillis()
+)
+
+fun computeQuoteIntegrityHash(project: ActiveProject): String {
+    val annexesFingerprint = project.annexes.joinToString(";") { a ->
+        "${a.id}:${a.conceptName}:${a.quantity}:${a.unitPriceMxn}:${a.approvedByClient ?: "P"}"
+    }
+    val payload = buildString {
+        append(project.id).append('|')
+        append(project.contractorId).append('|')
+        append(String.format(Locale.US, "%.2f", project.quotedSubtotalMxn)).append('|')
+        append(project.includeIva).append('|')
+        append(String.format(Locale.US, "%.2f", project.visitFeeMxn)).append('|')
+        append(String.format(Locale.US, "%.2f", project.grandTotalMxn)).append('|')
+        append(annexesFingerprint)
+    }
+    return runCatching {
+        val digest = MessageDigest.getInstance("SHA-256").digest(payload.toByteArray(Charsets.UTF_8))
+        val hex = digest.take(4).joinToString("") { "%02X".format(it) }
+        "CM-SLW-$hex"
+    }.getOrElse {
+        val fallback = (payload.hashCode().toUInt().toString(16)).uppercase().padStart(8, '0').take(8)
+        "CM-SLW-$fallback"
+    }
+}
+
+enum class QuoteApprovalStatus(val label: String) {
+    PENDIENTE("Pendiente de aprobación"),
+    APROBADA("Aprobada por Cliente"),
+    RECHAZADA("Rechazada por Cliente")
 }
 
 data class QuoteLineItem(
@@ -325,13 +370,58 @@ data class QuoteLineItem(
     val enteredLaborPriceMxn: Double,
     val quantity: Double,
     val materialBrand: String,
-    val materialUnitCost: Double
+    val materialUnitCost: Double,
+    val deliveryChecked: Boolean = false,
+    val finalEvidencePhotoUri: String? = null,
+    val deliveryNote: String = ""
 ) {
     val effectiveLaborUnit: Double get() = maxOf(enteredLaborPriceMxn, floorPriceMxn)
     val wasClampedToFloor: Boolean get() = enteredLaborPriceMxn < floorPriceMxn
     val laborTotal: Double get() = effectiveLaborUnit * quantity
     val materialTotal: Double get() = materialUnitCost * quantity
+    val isDeliveryComplete: Boolean get() = deliveryChecked && !finalEvidencePhotoUri.isNullOrBlank()
 }
+
+enum class PdfPaperFormat(
+    val label: String,
+    val widthPt: Int,
+    val heightPt: Int
+) {
+    LETTER("Carta (8.5×11\")", 612, 792),
+    A4("A4 (210×297 mm)", 595, 842)
+}
+
+data class DailySiteLogEntry(
+    val id: String,
+    val dateLabel: String,
+    val progressPct: Int,
+    val photoUri: String? = null,
+    val note: String
+)
+
+data class ExecutiveQuoteLineRow(
+    val index: Int,
+    val concept: String,
+    val quantityLabel: String,
+    val materialBrand: String,
+    val integratedUnitMxn: Double,
+    val integratedTotalMxn: Double
+)
+
+data class ExecutiveQuoteBreakdown(
+    val rows: List<ExecutiveQuoteLineRow>,
+    val subtotalBeforeCreditMxn: Double,
+    val visitCreditMxn: Double,
+    val subtotalAfterCreditMxn: Double,
+    val ivaAmountMxn: Double,
+    val grandTotalMxn: Double,
+    val milestone30StartMxn: Double,
+    val milestone40ProgressMxn: Double,
+    val milestone30DeliveryMxn: Double,
+    val honestSealActive: Boolean,
+    val folio: String,
+    val verificationHash: String
+)
 
 data class QuoteDraft(
     val projectTitle: String = "Remodelación muro y fachada",
@@ -351,8 +441,106 @@ data class QuoteDraft(
     val contingencyPct: Double = 5.0,
     val profitPct: Double = 28.0,
     val includeIva: Boolean = false,
-    val visitCreditMxn: Double = 290.0
-)
+    val visitCreditMxn: Double = 290.0,
+    val approvalStatus: QuoteApprovalStatus = QuoteApprovalStatus.PENDIENTE,
+    val approvalUpdatedAtMillis: Long = 0L,
+    val rejectionReason: String = "",
+    val updatedAtMillis: Long = 0L,
+    val beforePhotoUri: String? = null,
+    val proposalPhotoUri: String? = null,
+    val beforeLabel: String = "Estado actual del sitio",
+    val proposalLabel: String = "Propuesta técnica",
+    val validityDays: Int = 15,
+    val dailyLogs: List<DailySiteLogEntry> = emptyList()
+) {
+    val completedDeliveriesCount: Int get() = lines.count { it.isDeliveryComplete }
+}
+
+/**
+ * Computes client-safe integrated unit prices and totals WITHOUT exposing any private margins
+ * (floor prices, waste %, payroll %, indirect %, contingency %, or profit %).
+ */
+fun computeExecutiveQuoteBreakdown(
+    draft: QuoteDraft,
+    contractor: ContractorProfile?
+): ExecutiveQuoteBreakdown {
+    val rawLaborCost = draft.lines.sumOf { it.laborTotal }
+    val materialCost = draft.lines.sumOf { it.materialTotal }
+    val regimeAdjustedLabor = when (draft.regime) {
+        LaborRegime.NOMINA -> rawLaborCost * (1.0 + draft.payrollLoadPct / 100.0)
+        LaborRegime.DESTAJO -> rawLaborCost * (1.0 + draft.wastePct / 100.0)
+        LaborRegime.POR_HORA -> rawLaborCost / (draft.hourEfficiencyPct / 100.0).coerceIn(0.75, 0.85)
+    }
+    val crewMultiplier = if (draft.chargeMode == ChargeMode.JORNADA && draft.crewPlanned > 0) {
+        (draft.crewCheckedIn.toDouble() / draft.crewPlanned.toDouble()).coerceIn(0.25, 1.0)
+    } else 1.0
+    val effectiveMachinery = if (draft.heavyMachineryEvidenceUri != null) draft.heavyMachineryCost else 0.0
+    val directCost = (regimeAdjustedLabor * crewMultiplier) + materialCost + effectiveMachinery
+    val indirectAmount = directCost * (draft.indirectPct / 100.0)
+    val contingencyAmount = directCost * (draft.contingencyPct / 100.0)
+    val baseBeforeProfit = directCost + indirectAmount + contingencyAmount
+    val profitAmount = baseBeforeProfit * (draft.profitPct / 100.0)
+    val subtotalBeforeCredit = baseBeforeProfit + profitAmount
+    val subtotalAfterCredit = (subtotalBeforeCredit - draft.visitCreditMxn).coerceAtLeast(0.0)
+    val ivaAmount = if (draft.includeIva) subtotalAfterCredit * 0.16 else 0.0
+    val grandTotal = subtotalAfterCredit + ivaAmount
+
+    val scaleFactor = if (directCost > 0.0) subtotalBeforeCredit / directCost else 1.0
+    val rows = draft.lines.mapIndexed { idx, line ->
+        val integratedUnit = (line.effectiveLaborUnit + line.materialUnitCost) * scaleFactor
+        val integratedTotal = integratedUnit * line.quantity
+        ExecutiveQuoteLineRow(
+            index = idx + 1,
+            concept = line.concept,
+            quantityLabel = "${line.quantity.toInt()} ${line.unit}",
+            materialBrand = line.materialBrand,
+            integratedUnitMxn = integratedUnit,
+            integratedTotalMxn = integratedTotal
+        )
+    }
+
+    val isFloorRespected = draft.lines.all { !it.wasClampedToFloor }
+    val noGhostMachinery = draft.heavyMachineryCost == 0.0 || draft.heavyMachineryEvidenceUri != null
+    val brandMaterialsOk = draft.lines.all { it.materialBrand.isNotBlank() }
+    val honestSeal = isFloorRespected && noGhostMachinery && brandMaterialsOk
+
+    val payload = buildString {
+        append(draft.projectTitle).append('|')
+        append(draft.clientName).append('|')
+        append(draft.zoneName).append('|')
+        append(contractor?.id.orEmpty()).append('|')
+        append(String.format(java.util.Locale.US, "%.2f", grandTotal)).append('|')
+        append(draft.includeIva).append('|')
+        draft.lines.forEach { l ->
+            append(l.id).append(':').append(l.quantity).append(':')
+                .append(String.format(java.util.Locale.US, "%.2f", l.effectiveLaborUnit)).append(';')
+        }
+    }
+    val shortHex = runCatching {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(payload.toByteArray(Charsets.UTF_8))
+        digest.take(4).joinToString("") { "%02X".format(it) }
+    }.getOrElse {
+        (payload.hashCode().toUInt().toString(16)).uppercase().padStart(8, '0').take(8)
+    }
+    val folio = "COT-SLW-${shortHex.take(6)}"
+    val hash = "CM-SLW-$shortHex"
+
+    return ExecutiveQuoteBreakdown(
+        rows = rows,
+        subtotalBeforeCreditMxn = subtotalBeforeCredit,
+        visitCreditMxn = draft.visitCreditMxn,
+        subtotalAfterCreditMxn = subtotalAfterCredit,
+        ivaAmountMxn = ivaAmount,
+        grandTotalMxn = grandTotal,
+        milestone30StartMxn = grandTotal * 0.30,
+        milestone40ProgressMxn = grandTotal * 0.40,
+        milestone30DeliveryMxn = grandTotal * 0.30,
+        honestSealActive = honestSeal,
+        folio = folio,
+        verificationHash = hash
+    )
+}
 
 data class SyncQueueItem(
     val id: Long = 0,
@@ -402,19 +590,114 @@ fun formatMxnCompact(amount: Double): String {
     return formatter.format(amount)
 }
 
+enum class QuoteDecision(val label: String) {
+    PENDIENTE("Cotización pendiente"),
+    ACEPTADA("Contratada"),
+    RECHAZADA("Rechazada (sin reembolso)")
+}
+
+data class VisitFeeBreakdown(
+    val distanceKm: Double,
+    val perKmRateMxn: Double,
+    val travelCostMxn: Double,
+    val surveyBaseFeeMxn: Double,
+    val foreignSurchargeMxn: Double,
+    val urgentSurchargeMxn: Double,
+    val blocks30Min: Int,
+    val ratePer30MinMxn: Double,
+    val timeBlocksCostMxn: Double
+) {
+    val totalMxn: Double
+        get() = travelCostMxn + surveyBaseFeeMxn + foreignSurchargeMxn + urgentSurchargeMxn + timeBlocksCostMxn
+}
+
+data class VisitMeterState(
+    val projectId: String,
+    val verificationPin: String,
+    val pinVerifiedAtMillis: Long? = null,
+    val timerRunning: Boolean = false,
+    val accumulatedSeconds: Long = 0L,
+    val lastStartedAtMillis: Long? = null,
+    val extra30MinBlocksOverride: Int = 0,
+    val isRefundableIfHired: Boolean = true,
+    val quoteDecision: QuoteDecision = QuoteDecision.PENDIENTE,
+    val noShowReported: Boolean = false,
+    val updatedAtMillis: Long = System.currentTimeMillis()
+) {
+    fun currentElapsedSeconds(nowMillis: Long = System.currentTimeMillis()): Long {
+        val runningExtra = if (timerRunning && lastStartedAtMillis != null) {
+            ((nowMillis - lastStartedAtMillis) / 1000L).coerceAtLeast(0L)
+        } else 0L
+        return (accumulatedSeconds + runningExtra).coerceAtLeast(0L)
+    }
+
+    fun billed30MinBlocks(nowMillis: Long = System.currentTimeMillis()): Int {
+        if (pinVerifiedAtMillis == null && extra30MinBlocksOverride <= 0) return 0
+        val elapsed = currentElapsedSeconds(nowMillis)
+        val fromTime = if (elapsed > 0L) ((elapsed + 1799L) / 1800L).toInt() else 1
+        return maxOf(fromTime, extra30MinBlocksOverride).coerceAtLeast(1)
+    }
+
+    val isBonusCredited: Boolean
+        get() = isRefundableIfHired && quoteDecision != QuoteDecision.RECHAZADA
+
+    val bonusStatusLabel: String
+        get() = when {
+            quoteDecision == QuoteDecision.RECHAZADA -> "Visita cobrada sin reembolso (cotización rechazada)"
+            !isRefundableIfHired -> "Visita NO bonificable (cargo fijo)"
+            quoteDecision == QuoteDecision.ACEPTADA -> "100% bonificada en la obra contratada"
+            else -> "100% bonificable si contrata"
+        }
+}
+
+fun generateVisitPin(projectId: String): String {
+    val raw = (projectId.hashCode() and 0x7FFFFFFF) % 9000 + 1000
+    return raw.toString()
+}
+
+fun calculateVisitBreakdown(
+    vehicle: VehicleType,
+    distanceKm: Double,
+    isArchitect: Boolean,
+    isForeign: Boolean,
+    isUrgent2h: Boolean,
+    blocks30Min: Int = 0
+): VisitFeeBreakdown {
+    val safeKm = distanceKm.coerceAtLeast(0.0)
+    val safeBlocks = blocks30Min.coerceAtLeast(0)
+    val travelCost = safeKm * vehicle.perKmRate
+    val technicalBase = if (isArchitect) 350.0 else 120.0
+    val surveyBaseFee = vehicle.baseFee + technicalBase
+    val foreignCost = if (isForeign) vehicle.foreignFee else 0.0
+    val urgentCost = if (isUrgent2h) 180.0 else 0.0
+    val timeCost = safeBlocks * vehicle.halfHourRate
+    return VisitFeeBreakdown(
+        distanceKm = safeKm,
+        perKmRateMxn = vehicle.perKmRate,
+        travelCostMxn = travelCost,
+        surveyBaseFeeMxn = surveyBaseFee,
+        foreignSurchargeMxn = foreignCost,
+        urgentSurchargeMxn = urgentCost,
+        blocks30Min = safeBlocks,
+        ratePer30MinMxn = vehicle.halfHourRate,
+        timeBlocksCostMxn = timeCost
+    )
+}
+
 fun calculateVisitFee(
     vehicle: VehicleType,
     distanceKm: Double,
     isArchitect: Boolean,
     isForeign: Boolean,
     isUrgent2h: Boolean
-): Double {
-    val technicalFee = if (isArchitect) 350.0 else 120.0
-    val distanceCost = distanceKm * vehicle.perKmRate
-    val foreignCost = if (isForeign) vehicle.foreignFee else 0.0
-    val urgentCost = if (isUrgent2h) 180.0 else 0.0
-    return vehicle.baseFee + distanceCost + foreignCost + urgentCost
-}
+): Double = calculateVisitBreakdown(
+    vehicle = vehicle,
+    distanceKm = distanceKm,
+    isArchitect = isArchitect,
+    isForeign = isForeign,
+    isUrgent2h = isUrgent2h,
+    blocks30Min = 0
+).totalMxn
 
 fun estimateEtaMinutes(distanceKm: Double, vehicle: VehicleType): Int {
     val minutesPerKm = when (vehicle) {
@@ -424,4 +707,118 @@ fun estimateEtaMinutes(distanceKm: Double, vehicle: VehicleType): Int {
     }
     return kotlin.math.round(6.0 + distanceKm * minutesPerKm).toInt().coerceIn(8, 65)
 }
+
+enum class TransferStatus(val label: String) {
+    SIN_COMPROBANTE("Sin comprobante"),
+    COMPROBANTE_ENVIADO("Comprobante enviado")
+}
+
+data class PaymentProtectionState(
+    val projectId: String,
+    val method: VisitPaymentMethod = VisitPaymentMethod.EFECTIVO_AL_LLEGAR,
+    val clientCashDelivered: Boolean = false,
+    val clientCashDeliveredAtMillis: Long? = null,
+    val proCashReceived: Boolean = false,
+    val proCashReceivedAtMillis: Long? = null,
+    val receiptFolio: String? = null,
+    val receiptAmountMxn: Double? = null,
+    val receiptTimestampMillis: Long? = null,
+    val receiptGpsLabel: String? = null,
+    val transferProofUri: String? = null,
+    val transferAmountMxn: Double? = null,
+    val transferReference: String = "",
+    val transferStatus: TransferStatus = TransferStatus.SIN_COMPROBANTE,
+    val transferMismatchWarning: String? = null,
+    val transferSentAtMillis: Long? = null,
+    val updatedAtMillis: Long = System.currentTimeMillis()
+) {
+    val isCashDoubleConfirmed: Boolean
+        get() = clientCashDelivered && proCashReceived && !receiptFolio.isNullOrBlank()
+}
+
+sealed interface TransferValidationResult {
+    data class Valid(
+        val amountMxn: Double,
+        val mismatchWarning: String?
+    ) : TransferValidationResult
+
+    data class Invalid(
+        val message: String
+    ) : TransferValidationResult
+}
+
+fun validateTransferInput(
+    amountText: String,
+    proofUri: String?,
+    pendingBalanceMxn: Double
+): TransferValidationResult {
+    if (proofUri.isNullOrBlank()) {
+        return TransferValidationResult.Invalid("Adjunta el archivo del comprobante antes de enviar.")
+    }
+    val cleaned = amountText.trim().replace(",", "").replace("$", "")
+    if (cleaned.isEmpty()) {
+        return TransferValidationResult.Invalid("Ingresa el monto numérico de la transferencia (mayor a 0).")
+    }
+    if (cleaned.equals("NaN", ignoreCase = true) || cleaned.equals("Infinity", ignoreCase = true) || cleaned.equals("-Infinity", ignoreCase = true)) {
+        return TransferValidationResult.Invalid("Monto inválido (NaN/no numérico). Ingresa una cantidad válida mayor a 0.")
+    }
+    val parsed = cleaned.toDoubleOrNull()
+    if (parsed == null || parsed.isNaN() || !parsed.isFinite()) {
+        return TransferValidationResult.Invalid("Monto inválido. Escribe solo números mayores a 0.")
+    }
+    if (parsed <= 0.0) {
+        return TransferValidationResult.Invalid("El monto debe ser estrictamente mayor a $0 MXN.")
+    }
+    val warning = if (pendingBalanceMxn > 0.0 && kotlin.math.abs(parsed - pendingBalanceMxn) > 0.5) {
+        "Aviso: el monto ingresado (${formatMxn(parsed)}) difiere del saldo pendiente (${formatMxn(pendingBalanceMxn)}). Puedes continuar si se trata de un abono o ajuste."
+    } else null
+    return TransferValidationResult.Valid(amountMxn = parsed, mismatchWarning = warning)
+}
+
+fun generateReceiptFolio(projectId: String, timestampMillis: Long): String {
+    val seed = "${projectId}_$timestampMillis"
+    val code = runCatching {
+        val digest = MessageDigest.getInstance("SHA-256").digest(seed.toByteArray(Charsets.UTF_8))
+        digest.take(4).joinToString("") { "%02X".format(it) }
+    }.getOrElse {
+        (seed.hashCode().toUInt().toString(16)).uppercase().padStart(8, '0').take(8)
+    }
+    return "REC-CM-$code"
+}
+
+fun formatReceiptDate(timestampMillis: Long): String {
+    val sdf = java.text.SimpleDateFormat("dd/MM/yyyy", Locale("es", "MX"))
+    return sdf.format(java.util.Date(timestampMillis))
+}
+
+fun formatReceiptTime(timestampMillis: Long): String {
+    val sdf = java.text.SimpleDateFormat("HH:mm:ss", Locale("es", "MX"))
+    return sdf.format(java.util.Date(timestampMillis))
+}
+
+fun zoneGpsLabel(zone: SaltilloZone?, fallbackZoneName: String): String {
+    val lat = 25.49 - ((zone?.mapY ?: 0.45f) * 0.14)
+    val lon = -101.07 + ((zone?.mapX ?: 0.52f) * 0.18)
+    val name = zone?.name ?: fallbackZoneName
+    return String.format(Locale.US, "%.4f, %.4f", lat, lon) + " ($name, Saltillo)"
+}
+
+val DISPUTE_REASON_TAGS: List<String> = listOf(
+    "No se presentó",
+    "Trabajo incompleto",
+    "Mala calidad",
+    "Cobro distinto"
+)
+
+fun PaymentProtectionState?.hasVerifiedPaymentForRating(): Boolean {
+    if (this == null) return false
+    val cashConfirmed = isCashDoubleConfirmed || clientCashDelivered
+    val transferValid = transferStatus == TransferStatus.COMPROBANTE_ENVIADO &&
+        !transferProofUri.isNullOrBlank() &&
+        (transferAmountMxn ?: 0.0) > 0.0
+    return cashConfirmed || transferValid
+}
+
+
+
 

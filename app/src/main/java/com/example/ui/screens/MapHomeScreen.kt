@@ -39,12 +39,15 @@ fun MapHomeScreen(
     onSelectContractor: (String) -> Unit,
     onOpenProfile: (String) -> Unit,
     onScheduleVisitClick: (ContractorProfile, Boolean) -> Unit,
+    onRequestService: (ContractorProfile, String) -> Unit = { _, _ -> },
+    onWhatsappClick: (ContractorProfile) -> Unit = {},
     onUpdateProAvailability: (String, AvailabilityStatus) -> Unit,
     onUpdateProVehicle: (String, VehicleType) -> Unit,
     onUpdateProZone: (String, String) -> Unit = { _, _ -> },
     computeDistanceKm: (String, String) -> Double,
     modifier: Modifier = Modifier
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
     val isProMode = state.role == AppRole.CONTRATISTA || state.role == AppRole.ARQUITECTO
     val selectedContractor = state.selectedContractor
     val clientZone = state.zones.firstOrNull { it.id == state.selectedZoneId }
@@ -54,7 +57,8 @@ fun MapHomeScreen(
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background),
+            .background(MaterialTheme.colorScheme.background)
+            .testTag("map_home_list"),
         contentPadding = PaddingValues(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
@@ -245,16 +249,34 @@ fun MapHomeScreen(
                     isForeign,
                     false
                 )
+                val destName = clientZone?.name ?: "Centro"
                 SelectedContractorSheetCard(
                     contractor = selectedContractor,
-                    destinationZone = clientZone?.name ?: "Centro",
+                    destinationZone = destName,
                     sameZone = sameZone,
                     distanceKm = distKm,
                     etaMinutes = liveEta,
                     isForeign = isForeign,
+                    isProMode = isProMode,
                     estimatedVisitFee = visitFee,
                     cashBlocked = state.activeClientContact?.cashBlocked == true,
                     onOpenProfile = { onOpenProfile(selectedContractor.id) },
+                    onWhatsappContact = {
+                        onWhatsappClick(selectedContractor)
+                        openWhatsApp(
+                            context,
+                            selectedContractor.whatsappDigits,
+                            "Hola ${selectedContractor.ownerName}, te contacto desde Construction Map (Saltillo). Necesito un servicio de ${selectedContractor.trade.label} en Col. $destName."
+                        )
+                    },
+                    onRequestService = {
+                        onRequestService(selectedContractor, state.selectedZoneId)
+                        openWhatsApp(
+                            context,
+                            selectedContractor.whatsappDigits,
+                            "Hola ${selectedContractor.ownerName}, quiero solicitar un servicio de ${selectedContractor.trade.label} en Col. $destName desde Construction Map."
+                        )
+                    },
                     onScheduleVisit = { onScheduleVisitClick(selectedContractor, false) },
                     onEmergency2h = { onScheduleVisitClick(selectedContractor, true) }
                 )
@@ -409,7 +431,14 @@ private fun ProDispatchPanel(
                         Text(
                             text = "${formatMxnCompact(v.baseFee)}+${v.perKmRate.toInt()}/km",
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (selected) Color(0xFFFFEDE0) else Color(0xFFB5BDC7)
+                            color = if (selected) Color(0xFFFFEDE0) else Color(0xFFB5BDC7),
+                            maxLines = 1
+                        )
+                        Text(
+                            text = "${formatMxnCompact(v.halfHourRate)}/30m",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (selected) Color(0xFFFFEDE0) else Color(0xFF9AA4B2),
+                            maxLines = 1
                         )
                     }
                 }
@@ -465,9 +494,12 @@ private fun SelectedContractorSheetCard(
     distanceKm: Double,
     etaMinutes: Int,
     isForeign: Boolean,
+    isProMode: Boolean,
     estimatedVisitFee: Double,
     cashBlocked: Boolean,
     onOpenProfile: () -> Unit,
+    onWhatsappContact: () -> Unit,
+    onRequestService: () -> Unit,
     onScheduleVisit: () -> Unit,
     onEmergency2h: () -> Unit
 ) {
@@ -552,16 +584,35 @@ private fun SelectedContractorSheetCard(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column {
-                Text(
-                    text = "Visita ${contractor.vehicle.shortLabel} (100% bonificable)",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = GraphiteMuted
-                )
-                Text(
-                    text = formatMxn(estimatedVisitFee),
-                    style = MaterialTheme.typography.titleLarge,
-                    color = GraphiteDeep
-                )
+                if (isProMode) {
+                    val baseTech = if (contractor.isArchitect) 350.0 else 120.0
+                    Text(
+                        text = "Visita ${contractor.vehicle.shortLabel} (100% bonificable si contrata)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = GraphiteMuted
+                    )
+                    Text(
+                        text = formatMxn(estimatedVisitFee),
+                        style = MaterialTheme.typography.titleLarge,
+                        color = GraphiteDeep
+                    )
+                    Text(
+                        text = "Base ${formatMxnCompact(contractor.vehicle.baseFee + baseTech)} + ${String.format("%.1f", distanceKm)} km×${formatMxnCompact(contractor.vehicle.perKmRate)} + ${formatMxnCompact(contractor.vehicle.halfHourRate)}/30m",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = CopperDark
+                    )
+                } else {
+                    Text(
+                        text = "Contacto directo · Cero comisiones",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = GraphiteMuted
+                    )
+                    Text(
+                        text = if (contractor.availability == AvailabilityStatus.DISPONIBLE) "Disponible hoy" else contractor.availability.label,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = EmeraldVerified
+                    )
+                }
             }
             TextButton(
                 onClick = onOpenProfile,
@@ -573,10 +624,10 @@ private fun SelectedContractorSheetCard(
             }
         }
 
-        if (cashBlocked) {
+        if (cashBlocked && isProMode) {
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "Tu cuenta está en modo Solo Transferencia Previa por historial de impago.",
+                text = "Cuenta de cliente en modo Solo Transferencia Previa por historial de impago.",
                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                 color = AlertCrimson
             )
@@ -587,32 +638,61 @@ private fun SelectedContractorSheetCard(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Button(
-                onClick = onScheduleVisit,
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 48.dp)
-                    .testTag("schedule_visit_button"),
-                colors = ButtonDefaults.buttonColors(containerColor = GraphiteDeep),
-                shape = RoundedCornerShape(12.dp)
-            ) {
-                Icon(Icons.Rounded.EventAvailable, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("Agendar Visita")
-            }
-            if (contractor.emergencyAvailable) {
+            if (isProMode) {
                 Button(
-                    onClick = onEmergency2h,
+                    onClick = onScheduleVisit,
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 48.dp)
-                        .testTag("emergency_visit_button"),
-                    colors = ButtonDefaults.buttonColors(containerColor = CopperPrimary),
+                        .testTag("schedule_visit_button"),
+                    colors = ButtonDefaults.buttonColors(containerColor = GraphiteDeep),
                     shape = RoundedCornerShape(12.dp)
                 ) {
-                    Icon(Icons.Rounded.FlashOn, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Rounded.EventAvailable, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Agendar Visita")
+                }
+                if (contractor.emergencyAvailable) {
+                    Button(
+                        onClick = onEmergency2h,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("emergency_visit_button"),
+                        colors = ButtonDefaults.buttonColors(containerColor = CopperPrimary),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(Icons.Rounded.FlashOn, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Urgencia 2h")
+                    }
+                }
+            } else {
+                Button(
+                    onClick = onWhatsappContact,
+                    modifier = Modifier
+                        .weight(1.25f)
+                        .heightIn(min = 48.dp)
+                        .testTag("whatsapp_contact_button"),
+                    colors = ButtonDefaults.buttonColors(containerColor = EmeraldVerified),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(Icons.Rounded.Chat, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Contactar por WhatsApp", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                OutlinedButton(
+                    onClick = onRequestService,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("request_service_button"),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = CopperDark)
+                ) {
+                    Icon(Icons.Rounded.Build, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("Urgencia 2h")
+                    Text("Solicitar servicio", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
