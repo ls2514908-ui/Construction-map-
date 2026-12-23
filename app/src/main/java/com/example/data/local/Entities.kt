@@ -151,3 +151,26 @@ data class PushAlertEntity(
     val isRead: Boolean,
     val syncStateName: String
 )
+
+@Entity(tableName = "user_posts")
+data class UserPostEntity(
+    @PrimaryKey val id: String,
+    val ownerId: String,
+    val authorName: String,
+    val authorRoleName: String,
+    val typeName: String,
+    val title: String,
+    val description: String,
+    val mediaUrl: String,
+    val localPath: String?,
+    val resKey: String,
+    val mimeType: String,
+    val isVideo: Boolean,
+    val zoneName: String,
+    val durationSec: Int,
+    val likes: Int,
+    val views: Int,
+    val createdAtMillis: Long,
+    val syncStateName: String,
+    val uploadError: String?
+)

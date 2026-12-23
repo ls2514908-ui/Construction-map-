@@ -223,6 +223,10 @@ class UserProfileRepository(context: Context) {
             val profileRef = accountRef.collection("profiles").document(type.name)
             val exists = profileRef.get().await().exists()
 
+            val safePhotoUrl = profile.photoUrl.trim()
+                .takeIf { it.isBlank() || (!MediaUploadRepository.isTemporaryBlobUrl(it) && it.startsWith("https://")) }
+                ?: ""
+
             val payload = buildMap<String, Any> {
                 if (!exists) {
                     put("userId", uid)
@@ -240,6 +244,9 @@ class UserProfileRepository(context: Context) {
                 put("zoneName", profile.zoneName.take(80))
                 put("clabe", profile.clabe.trim().take(30))
                 put("bio", profile.bio.trim().take(400))
+                put("photoUrl", safePhotoUrl.take(1024))
+                put("followersCount", profile.followersCount.coerceAtLeast(0))
+                put("projectsCount", profile.projectsCount.coerceAtLeast(0))
                 put("profileCompleted", true)
                 put("updatedAt", FieldValue.serverTimestamp())
             }
@@ -259,6 +266,8 @@ class UserProfileRepository(context: Context) {
                     "phone" to profile.phone.trim().take(30),
                     "zoneId" to profile.zoneId.take(40),
                     "zoneName" to profile.zoneName.take(80),
+                    "photoUrl" to safePhotoUrl.take(1024),
+                    "followersCount" to profile.followersCount.coerceAtLeast(0),
                     "clientProfileReady" to ((accountSnap.getBoolean("clientProfileReady") ?: false) || type == AccountType.CLIENTE),
                     "contractorProfileReady" to ((accountSnap.getBoolean("contractorProfileReady") ?: false) || type.isContractorSide),
                     "updatedAt" to FieldValue.serverTimestamp()
@@ -270,6 +279,96 @@ class UserProfileRepository(context: Context) {
             throw e
         } catch (e: Exception) {
             Result.failure(handleFirestoreError(e, OperationType.WRITE, profilePath))
+        }
+    }
+
+    fun observePosts(userId: String): Flow<List<UserPostDoc>> = callbackFlow {
+        val colRef = firestore.collection("users").document(userId).collection("posts")
+        val listener = colRef.addSnapshotListener { snapshot, error ->
+            if (error != null) {
+                handleFirestoreError(error, OperationType.LIST, "users/$userId/posts")
+                trySend(emptyList())
+                return@addSnapshotListener
+            }
+            val list = snapshot?.documents?.mapNotNull { docSnap ->
+                runCatching {
+                    val parsed = docSnap.toObject(UserPostDoc::class.java) ?: return@runCatching null
+                    val created = docSnap.getTimestamp("createdAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    val updated = docSnap.getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    parsed.copy(
+                        id = docSnap.id,
+                        createdAt = created ?: parsed.createdAt,
+                        updatedAt = updated ?: parsed.updatedAt
+                    )
+                }.getOrNull()
+            }?.sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }.orEmpty()
+            trySend(list)
+        }
+        awaitClose { listener.remove() }
+    }
+
+    suspend fun savePost(post: UserPostDoc): Result<Unit> {
+        val uid = try {
+            requireUserId()
+        } catch (e: Exception) {
+            return Result.failure(e)
+        }
+        if (post.mediaUrl.isBlank() || MediaUploadRepository.isTemporaryBlobUrl(post.mediaUrl) || !post.mediaUrl.startsWith("https://")) {
+            return Result.failure(
+                IllegalArgumentException("No se guarda en Firestore una URL temporal (blob: o local). Se requiere la downloadURL permanente de Firebase Storage.")
+            )
+        }
+        val safePostId = post.id.ifBlank { "post_${System.currentTimeMillis()}" }.take(100)
+        val path = "users/$uid/posts/$safePostId"
+        return try {
+            val postRef = firestore.collection("users").document(uid).collection("posts").document(safePostId)
+            val exists = postRef.get().await().exists()
+            val payload = buildMap<String, Any> {
+                if (!exists) {
+                    put("userId", uid)
+                    put("createdAt", FieldValue.serverTimestamp())
+                }
+                put("authorName", post.authorName.trim().ifBlank { "Usuario Saltillo" }.take(120))
+                put("authorRole", AccountType.fromString(post.authorRole).name)
+                put("type", if (post.type in setOf("POST", "VIDEO", "REEL")) post.type else "POST")
+                put("title", post.title.trim().take(140))
+                put("description", post.description.trim().take(500))
+                put("mediaUrl", post.mediaUrl.trim().take(1024))
+                put("mimeType", post.mimeType.trim().take(80))
+                put("zoneName", post.zoneName.trim().take(80))
+                put("isVideo", post.isVideo)
+                put("durationSec", post.durationSec.coerceIn(0, 600))
+                put("likes", post.likes.coerceAtLeast(0))
+                put("views", post.views.coerceAtLeast(0))
+                put("updatedAt", FieldValue.serverTimestamp())
+            }
+            if (exists) {
+                postRef.update(payload).await()
+            } else {
+                postRef.set(payload).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(handleFirestoreError(e, OperationType.WRITE, path))
+        }
+    }
+
+    suspend fun deletePost(postId: String): Result<Unit> {
+        val uid = try {
+            requireUserId()
+        } catch (e: Exception) {
+            return Result.failure(e)
+        }
+        val path = "users/$uid/posts/$postId"
+        return try {
+            firestore.collection("users").document(uid).collection("posts").document(postId).delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(handleFirestoreError(e, OperationType.DELETE, path))
         }
     }
 }

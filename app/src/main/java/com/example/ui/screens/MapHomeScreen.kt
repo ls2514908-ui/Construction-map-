@@ -23,7 +23,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.tooling.preview.Preview
 import com.example.data.model.*
+import com.example.data.repository.SeedData
 import com.example.ui.components.*
 import com.example.ui.theme.*
 import com.example.ui.viewmodel.MainUiState
@@ -39,6 +41,7 @@ fun MapHomeScreen(
     onScheduleVisitClick: (ContractorProfile, Boolean) -> Unit,
     onUpdateProAvailability: (String, AvailabilityStatus) -> Unit,
     onUpdateProVehicle: (String, VehicleType) -> Unit,
+    onUpdateProZone: (String, String) -> Unit = { _, _ -> },
     computeDistanceKm: (String, String) -> Double,
     modifier: Modifier = Modifier
 ) {
@@ -46,6 +49,7 @@ fun MapHomeScreen(
     val selectedContractor = state.selectedContractor
     val clientZone = state.zones.firstOrNull { it.id == state.selectedZoneId }
     val activePro = state.activePro
+    val proBaseZone = activePro?.let { pro -> state.zones.firstOrNull { it.id == pro.zoneId } }
 
     LazyColumn(
         modifier = modifier
@@ -85,13 +89,15 @@ fun MapHomeScreen(
             }
         }
 
-        // Pro mode controls: Semáforo de Cuadrilla + Availability + Real Vehicle
+        // Pro mode controls: Semáforo de Cuadrilla + Availability + Real Vehicle + Base Zone
         if (isProMode && activePro != null) {
             item {
                 ProDispatchPanel(
                     pro = activePro,
+                    zones = state.zones,
                     onStatusChange = { onUpdateProAvailability(activePro.id, it) },
-                    onVehicleChange = { onUpdateProVehicle(activePro.id, it) }
+                    onVehicleChange = { onUpdateProVehicle(activePro.id, it) },
+                    onZoneChange = { onUpdateProZone(activePro.id, it) }
                 )
             }
         }
@@ -111,7 +117,11 @@ fun MapHomeScreen(
                             color = GraphiteDeep
                         )
                         Text(
-                            text = "Zona actual: ${clientZone?.name ?: "Centro"} (CP ${clientZone?.postalCode ?: "25000"}) · ${state.filteredMapContractors.size} perfiles",
+                            text = if (isProMode && activePro != null) {
+                                "Tu base: ${proBaseZone?.name ?: activePro.zoneName} (CP ${proBaseZone?.postalCode ?: "25000"}) · Obra: ${clientZone?.name ?: "Centro"}"
+                            } else {
+                                "Tu zona: ${clientZone?.name ?: "Centro"} (CP ${clientZone?.postalCode ?: "25000"}) · ${state.filteredMapContractors.size} perfiles"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = GraphiteMuted
                         )
@@ -168,7 +178,7 @@ fun MapHomeScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "TU ZONA:",
+                        text = if (isProMode) "ZONA DE OBRA:" else "TU ZONA:",
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                         color = GraphiteMuted
                     )
@@ -179,11 +189,13 @@ fun MapHomeScreen(
                             shape = RoundedCornerShape(50),
                             color = when {
                                 selected && zone.isForeign -> CopperDark
-                                selected -> GraphiteDeep
+                                selected -> CopperPrimary
                                 zone.isForeign -> CopperContainer
                                 else -> SoftStoneSurface
                             },
-                            modifier = Modifier.minimumInteractiveComponentSize()
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("zone_chip_${zone.id}")
                         ) {
                             Text(
                                 text = if (zone.isForeign) "${zone.name} (Foráneo)" else "${zone.name} · ${zone.postalCode}",
@@ -212,7 +224,10 @@ fun MapHomeScreen(
                 routeToZoneId = state.selectedZoneId,
                 isOfflineCached = true,
                 mapVersion = state.offlineStatus.mapCacheVersion,
-                onContractorSelected = { onSelectContractor(it.id) }
+                onContractorSelected = { onSelectContractor(it.id) },
+                onZoneSelected = { onSelectZone(it.id) },
+                isProMode = isProMode,
+                activeProZoneId = if (isProMode) activePro?.zoneId else null
             )
         }
 
@@ -221,6 +236,8 @@ fun MapHomeScreen(
             item {
                 val distKm = computeDistanceKm(selectedContractor.zoneId, state.selectedZoneId)
                 val isForeign = clientZone?.isForeign == true
+                val sameZone = selectedContractor.zoneId == state.selectedZoneId
+                val liveEta = estimateEtaMinutes(distKm, selectedContractor.vehicle)
                 val visitFee = calculateVisitFee(
                     selectedContractor.vehicle,
                     distKm,
@@ -231,7 +248,9 @@ fun MapHomeScreen(
                 SelectedContractorSheetCard(
                     contractor = selectedContractor,
                     destinationZone = clientZone?.name ?: "Centro",
+                    sameZone = sameZone,
                     distanceKm = distKm,
+                    etaMinutes = liveEta,
                     isForeign = isForeign,
                     estimatedVisitFee = visitFee,
                     cashBlocked = state.activeClientContact?.cashBlocked == true,
@@ -271,8 +290,10 @@ fun MapHomeScreen(
 @Composable
 private fun ProDispatchPanel(
     pro: ContractorProfile,
+    zones: List<SaltilloZone>,
     onStatusChange: (AvailabilityStatus) -> Unit,
-    onVehicleChange: (VehicleType) -> Unit
+    onVehicleChange: (VehicleType) -> Unit,
+    onZoneChange: (String) -> Unit
 ) {
     ArchitecturalCard(
         containerColor = GraphiteDeep,
@@ -394,6 +415,45 @@ private fun ProDispatchPanel(
                 }
             }
         }
+
+        Spacer(modifier = Modifier.height(10.dp))
+        Text(
+            text = "TU ZONA BASE EN EL MAPA (UBICACIÓN DEL PIN):",
+            style = MaterialTheme.typography.labelSmall,
+            color = Color(0xFF9AA4B2)
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            zones.forEach { zone ->
+                val selected = zone.id == pro.zoneId
+                Surface(
+                    onClick = { onZoneChange(zone.id) },
+                    shape = RoundedCornerShape(50),
+                    color = if (selected) EmeraldVerified else GraphiteSurface,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .border(
+                            1.dp,
+                            if (selected) EmeraldBright else Color(0xFF39424D),
+                            RoundedCornerShape(50)
+                        )
+                        .testTag("pro_zone_chip_${zone.id}")
+                ) {
+                    Text(
+                        text = "${zone.name} · ${zone.postalCode}",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = if (selected) Color.White else Color(0xFFCFD6DE),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -401,7 +461,9 @@ private fun ProDispatchPanel(
 private fun SelectedContractorSheetCard(
     contractor: ContractorProfile,
     destinationZone: String,
+    sameZone: Boolean,
     distanceKm: Double,
+    etaMinutes: Int,
     isForeign: Boolean,
     estimatedVisitFee: Double,
     cashBlocked: Boolean,
@@ -444,7 +506,11 @@ private fun SelectedContractorSheetCard(
                     )
                 }
                 Text(
-                    text = "${contractor.trade.label} · ${contractor.zoneName} → $destinationZone (${String.format("%.1f", distanceKm)} km)",
+                    text = if (sameZone) {
+                        "${contractor.trade.label} · Misma zona: ${contractor.zoneName} (${String.format("%.1f", distanceKm)} km)"
+                    } else {
+                        "${contractor.trade.label} · ${contractor.zoneName} → $destinationZone (${String.format("%.1f", distanceKm)} km)"
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = GraphiteMuted,
                     maxLines = 1,
@@ -461,7 +527,7 @@ private fun SelectedContractorSheetCard(
                         contentColor = EmeraldVerified
                     )
                     StatusBadge(
-                        text = "ETA ${contractor.etaMinutes} min",
+                        text = "ETA $etaMinutes min",
                         containerColor = AgendaBlueContainer,
                         contentColor = AgendaBlue
                     )
@@ -620,5 +686,30 @@ private fun ContractorCompactRow(
                 )
             }
         }
+    }
+}
+
+@Preview(showBackground = true)
+@Composable
+private fun MapHomeScreenPreview() {
+    ConstructionMapTheme {
+        MapHomeScreen(
+            state = MainUiState(
+                zones = SeedData.saltilloZones,
+                contractors = SeedData.contractors,
+                clientContacts = SeedData.clientContacts,
+                projects = SeedData.initialProjects,
+                tabulador = SeedData.tabuladorItems
+            ),
+            onTradeFilter = {},
+            onToggleHighRated = {},
+            onSelectZone = {},
+            onSelectContractor = {},
+            onOpenProfile = {},
+            onScheduleVisitClick = { _, _ -> },
+            onUpdateProAvailability = { _, _ -> },
+            onUpdateProVehicle = { _, _ -> },
+            computeDistanceKm = { _, _ -> 4.2 }
+        )
     }
 }

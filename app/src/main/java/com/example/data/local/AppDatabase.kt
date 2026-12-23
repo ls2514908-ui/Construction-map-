@@ -14,9 +14,10 @@ import androidx.room.RoomDatabase
         ClientContactEntity::class,
         SyncQueueEntity::class,
         AppMetaEntity::class,
-        PushAlertEntity::class
+        PushAlertEntity::class,
+        UserPostEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {

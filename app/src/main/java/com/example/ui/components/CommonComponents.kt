@@ -49,7 +49,8 @@ fun RoleSwitcherBar(
     onSyncClick: () -> Unit,
     onContactsClick: () -> Unit,
     onNotificationsClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isSignedIn: Boolean = true
 ) {
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -220,10 +221,10 @@ fun RoleSwitcherBar(
                             modifier = Modifier.size(14.dp)
                         )
                         Text(
-                            text = if (displayName.isNotBlank()) {
-                                "${currentRole.shortLabel} · $displayName"
-                            } else {
-                                "Perfil ${currentRole.shortLabel}"
+                            text = when {
+                                !isSignedIn -> "Vista previa · Entrar (${currentRole.shortLabel})"
+                                displayName.isNotBlank() -> "${currentRole.shortLabel} · $displayName"
+                                else -> "Perfil ${currentRole.shortLabel}"
                             },
                             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                             color = Color.White,

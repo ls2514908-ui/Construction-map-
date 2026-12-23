@@ -5,6 +5,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -14,12 +15,15 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -49,6 +53,9 @@ fun SaltilloMapCanvas(
     isOfflineCached: Boolean,
     mapVersion: String,
     onContractorSelected: (ContractorProfile) -> Unit,
+    onZoneSelected: (SaltilloZone) -> Unit = {},
+    isProMode: Boolean = false,
+    activeProZoneId: String? = null,
     modifier: Modifier = Modifier
 ) {
     val pulseTransition = rememberInfiniteTransition(label = "map_pulse")
@@ -64,6 +71,11 @@ fun SaltilloMapCanvas(
 
     val fromZone = zones.firstOrNull { it.id == routeFromZoneId }
     val toZone = zones.firstOrNull { it.id == routeToZoneId }
+    val sel = contractors.firstOrNull { it.id == selectedContractorId }
+
+    var scale by remember { mutableFloatStateOf(1f) }
+    var offsetX by remember { mutableFloatStateOf(0f) }
+    var offsetY by remember { mutableFloatStateOf(0f) }
 
     BoxWithConstraints(
         modifier = modifier
@@ -72,10 +84,31 @@ fun SaltilloMapCanvas(
             .clip(RoundedCornerShape(20.dp))
             .border(1.dp, SubtleOutline, RoundedCornerShape(20.dp))
             .background(Color(0xFFECE9E1))
+            .pointerInput(Unit) {
+                detectTransformGestures { _, pan, zoom, _ ->
+                    val newScale = (scale * zoom).coerceIn(1f, 3f)
+                    scale = newScale
+                    val maxPanX = (size.width * (newScale - 1f)) / 2f + 120f
+                    val maxPanY = (size.height * (newScale - 1f)) / 2f + 90f
+                    offsetX = (offsetX + pan.x).coerceIn(-maxPanX, maxPanX)
+                    offsetY = (offsetY + pan.y).coerceIn(-maxPanY, maxPanY)
+                }
+            }
+            .testTag("saltillo_map_canvas")
     ) {
         val widthDp = maxWidth
         val heightDp = maxHeight
 
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                    translationX = offsetX
+                    translationY = offsetY
+                }
+        ) {
         // Base cartographic architectural map of Saltillo, Coahuila
         Canvas(modifier = Modifier.fillMaxSize()) {
             val w = size.width
@@ -171,32 +204,74 @@ fun SaltilloMapCanvas(
             drawPath(fundPath, roadOuter, style = Stroke(width = 13f, cap = StrokeCap.Round))
             drawPath(fundPath, roadInner, style = Stroke(width = 9f, cap = StrokeCap.Round))
 
-            // Dashed active route Punto A -> Punto B
-            if (fromZone != null && toZone != null && fromZone.id != toZone.id) {
-                val pA = Offset(w * fromZone.mapX, h * fromZone.mapY)
-                val pB = Offset(w * toZone.mapX, h * toZone.mapY)
-                val mid = Offset((pA.x + pB.x) / 2f, minOf(pA.y, pB.y) - 34f)
-                val routePath = Path().apply {
-                    moveTo(pA.x, pA.y)
-                    quadraticTo(mid.x, mid.y, pB.x, pB.y)
-                }
-                drawPath(
-                    path = routePath,
-                    color = CopperPrimary,
-                    style = Stroke(
-                        width = 8f,
-                        cap = StrokeCap.Round,
-                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(18f, 12f), 0f)
-                    )
+            // Zone anchor dots so every colonia label sits on its exact cartographic coordinate
+            zones.forEach { zone ->
+                val zCenter = Offset(w * zone.mapX, h * zone.mapY)
+                val isTarget = zone.id == toZone?.id
+                val isProBase = isProMode && zone.id == activeProZoneId
+                drawCircle(
+                    color = when {
+                        isTarget -> CopperPrimary.copy(alpha = 0.25f)
+                        isProBase -> GraphiteDeep.copy(alpha = 0.22f)
+                        else -> Color.White.copy(alpha = 0.9f)
+                    },
+                    radius = if (isTarget || isProBase) 11f else 5.5f,
+                    center = zCenter
                 )
-                drawCircle(color = GraphiteDeep, radius = 12f, center = pA)
-                drawCircle(color = Color.White, radius = 6f, center = pA)
-                drawCircle(color = CopperPrimary, radius = 13f, center = pB)
-                drawCircle(color = Color.White, radius = 5f, center = pB)
+                drawCircle(
+                    color = when {
+                        isTarget -> CopperPrimary
+                        isProBase -> GraphiteDeep
+                        zone.isForeign -> CopperDark
+                        else -> GraphiteMuted.copy(alpha = 0.7f)
+                    },
+                    radius = if (isTarget || isProBase) 5.5f else 3f,
+                    center = zCenter
+                )
+            }
+
+            // Dashed active route from exact selected contractor pin -> Client/Obra zone
+            val pA = when {
+                sel != null -> Offset(w * sel.mapX, h * sel.mapY)
+                fromZone != null -> Offset(w * fromZone.mapX, h * fromZone.mapY)
+                else -> null
+            }
+            val pB = toZone?.let { Offset(w * it.mapX, h * it.mapY) }
+
+            if (pA != null && pB != null) {
+                val samePoint = kotlin.math.hypot((pA.x - pB.x).toDouble(), (pA.y - pB.y).toDouble()) < 8.0
+                if (!samePoint) {
+                    val mid = Offset((pA.x + pB.x) / 2f, minOf(pA.y, pB.y) - 34f)
+                    val routePath = Path().apply {
+                        moveTo(pA.x, pA.y)
+                        quadraticTo(mid.x, mid.y, pB.x, pB.y)
+                    }
+                    drawPath(
+                        path = routePath,
+                        color = CopperPrimary,
+                        style = Stroke(
+                            width = 8f,
+                            cap = StrokeCap.Round,
+                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(18f, 12f), 0f)
+                        )
+                    )
+                    drawCircle(color = GraphiteDeep, radius = 11f, center = pA)
+                    drawCircle(color = Color.White, radius = 5.5f, center = pA)
+                }
+
+                // Always draw Client / Obra destination ring on exact zone coordinates
+                drawCircle(
+                    color = CopperPrimary.copy(alpha = (1.5f - pulse).coerceIn(0f, 0.42f)),
+                    radius = 24f * pulse,
+                    center = pB
+                )
+                drawCircle(color = CopperPrimary, radius = if (samePoint) 22f else 13f, center = pB, style = if (samePoint) Stroke(width = 4.5f) else androidx.compose.ui.graphics.drawscope.Fill)
+                if (!samePoint) {
+                    drawCircle(color = Color.White, radius = 5.5f, center = pB)
+                }
             }
 
             // Pulse ring around selected contractor pin
-            val sel = contractors.firstOrNull { it.id == selectedContractorId }
             if (sel != null) {
                 val center = Offset(w * sel.mapX, h * sel.mapY)
                 val color = when (sel.availability) {
@@ -212,30 +287,88 @@ fun SaltilloMapCanvas(
             }
         }
 
-        // Zone labels (offline cached colonias)
+        // Clickable zone labels (offline cached colonias anchored to exact mapX/mapY without overlapping neighbor zones)
+        val placeAboveIds = remember { setOf("z_sanpatricio", "z_virreyes", "z_arteaga") }
+        val density = androidx.compose.ui.platform.LocalDensity.current
         zones.forEach { zone ->
-            val x = (widthDp * zone.mapX) - 34.dp
-            val y = (heightDp * zone.mapY) + 10.dp
-            Text(
-                text = if (zone.isForeign) "↗ ${zone.name}" else zone.name,
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontWeight = if (zone.isForeign) FontWeight.Bold else FontWeight.SemiBold,
-                    fontSize = 9.5.sp
-                ),
-                color = if (zone.isForeign) CopperDark else GraphiteMuted,
-                maxLines = 1,
+            key(zone.id) {
+            val isTarget = zone.id == toZone?.id
+            val isProBase = isProMode && zone.id == activeProZoneId
+            val placeAbove = zone.id in placeAboveIds
+            var pillWidthPx by remember { mutableIntStateOf(0) }
+            var pillHeightPx by remember { mutableIntStateOf(0) }
+            val bgColor = when {
+                isTarget -> CopperPrimary
+                isProBase -> GraphiteDeep
+                zone.isForeign -> CopperContainer.copy(alpha = 0.96f)
+                else -> Color.White.copy(alpha = 0.92f)
+            }
+            val textColor = when {
+                isTarget || isProBase -> Color.White
+                zone.isForeign -> CopperDark
+                else -> GraphiteDeep
+            }
+            val labelText = when {
+                isTarget && isProBase -> "★ ${zone.name}"
+                isTarget -> "● ${zone.name}"
+                isProBase -> "◆ ${zone.name}"
+                zone.isForeign -> "↗ ${zone.name}"
+                else -> zone.name
+            }
+            val anchorXPx = with(density) { (widthDp * zone.mapX).toPx() }
+            val anchorYPx = with(density) { (heightDp * zone.mapY).toPx() }
+            val gapPx = with(density) { 15.dp.toPx() }
+            val maxWPx = with(density) { widthDp.toPx() }
+            val maxHPx = with(density) { heightDp.toPx() }
+            val padPx = with(density) { 4.dp.toPx() }
+            val minYPx = with(density) { 36.dp.toPx() }
+            val maxBottomPadPx = with(density) { 32.dp.toPx() }
+
+            val rawX = anchorXPx - (pillWidthPx / 2f)
+            val rawY = if (placeAbove) anchorYPx - gapPx - pillHeightPx else anchorYPx + gapPx
+            val clampedX = rawX.coerceIn(padPx, (maxWPx - pillWidthPx - padPx).coerceAtLeast(padPx)).toInt()
+            val clampedY = rawY.coerceIn(minYPx, (maxHPx - pillHeightPx - maxBottomPadPx).coerceAtLeast(minYPx)).toInt()
+
+            Box(
                 modifier = Modifier
-                    .offset(x = x.coerceIn(4.dp, widthDp - 78.dp), y = y.coerceIn(4.dp, heightDp - 20.dp))
-                    .background(
-                        Color.White.copy(alpha = 0.72f),
-                        RoundedCornerShape(4.dp)
+                    .offset { androidx.compose.ui.unit.IntOffset(clampedX, clampedY) }
+                    .onSizeChanged {
+                        if (it.width != pillWidthPx) pillWidthPx = it.width
+                        if (it.height != pillHeightPx) pillHeightPx = it.height
+                    }
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(bgColor, RoundedCornerShape(6.dp))
+                    .border(
+                        width = if (isTarget || isProBase) 1.dp else 0.6.dp,
+                        color = when {
+                            isTarget -> Color.White
+                            isProBase -> Color.White.copy(alpha = 0.9f)
+                            else -> SubtleOutline.copy(alpha = 0.8f)
+                        },
+                        shape = RoundedCornerShape(6.dp)
                     )
-                    .padding(horizontal = 4.dp, vertical = 1.dp)
-            )
+                    .clickable { onZoneSelected(zone) }
+                    .padding(horizontal = 6.dp, vertical = 2.5.dp)
+                    .testTag("map_zone_${zone.id}"),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = labelText,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontWeight = if (isTarget || isProBase || zone.isForeign) FontWeight.Bold else FontWeight.SemiBold,
+                        fontSize = 9.5.sp
+                    ),
+                    color = textColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            }
         }
 
         // Clickable contractor pins with 48.dp touch target centered on exact map coordinates
         contractors.forEach { pro ->
+            key(pro.id) {
             val isSelected = pro.id == selectedContractorId
             val pinColor = when {
                 pro.quarantined -> AlertCrimson
@@ -248,7 +381,10 @@ fun SaltilloMapCanvas(
 
             Box(
                 modifier = Modifier
-                    .offset(x = pinX.coerceIn(0.dp, widthDp - 48.dp), y = pinY.coerceIn(0.dp, heightDp - 48.dp))
+                    .offset(
+                        x = pinX.coerceIn(0.dp, (widthDp - 48.dp).coerceAtLeast(0.dp)),
+                        y = pinY.coerceIn(0.dp, (heightDp - 48.dp).coerceAtLeast(0.dp))
+                    )
                     .size(48.dp)
                     .clip(CircleShape)
                     .clickable { onContractorSelected(pro) }
@@ -276,6 +412,44 @@ fun SaltilloMapCanvas(
                         contentDescription = "${pro.businessName} — ${pro.availability.label}",
                         tint = Color.White,
                         modifier = Modifier.size(if (isSelected) 18.dp else 15.dp)
+                    )
+                }
+            }
+            }
+        }
+        } // end transformable map layer
+
+        // Top-right reset view button when panned/zoomed
+        if (scale > 1.02f || offsetX != 0f || offsetY != 0f) {
+            Surface(
+                onClick = {
+                    scale = 1f
+                    offsetX = 0f
+                    offsetY = 0f
+                },
+                shape = RoundedCornerShape(10.dp),
+                color = GraphiteDeep.copy(alpha = 0.88f),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(10.dp)
+                    .minimumInteractiveComponentSize()
+                    .testTag("map_reset_view_button")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.MyLocation,
+                        contentDescription = "Centrar mapa",
+                        tint = Color.White,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                        text = "Centrar",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = Color.White
                     )
                 }
             }
@@ -324,6 +498,7 @@ fun SaltilloMapCanvas(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                LegendDot(CopperPrimary, if (isProMode) "Obra" else "Tu zona")
                 LegendDot(EmeraldVerified, "Hoy 2h")
                 LegendDot(AgendaBlue, "Agenda")
                 LegendDot(UnavailableGray, "Ocupado")

@@ -16,8 +16,8 @@ private const val DEBUG_STORE_PREFIX = "com.google.firebase.appcheck.debug.store
 private const val DEBUG_SECRET_KEY = "com.google.firebase.appcheck.debug.DEBUG_SECRET"
 private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
 
-fun configureAppCheck(context: Context, intent: Intent?) {
-    try {
+fun configureAppCheck(context: Context, intent: Intent?): String? {
+    return try {
         if (FirebaseApp.getApps(context).isEmpty()) {
             FirebaseApp.initializeApp(context)
         }
@@ -43,6 +43,7 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                 DebugAppCheckProviderFactory.getInstance()
             )
             Log.d(TAG, "DebugAppCheckProviderFactory installed.")
+            null
         } else {
             val resId = context.resources.getIdentifier(RECAPTCHA_SITE_KEY_RES, "string", context.packageName)
             if (resId != 0) {
@@ -52,14 +53,21 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                         RecaptchaAppCheckProviderFactory.getInstance(siteKey)
                     )
                     Log.d(TAG, "RecaptchaAppCheckProviderFactory installed.")
+                    null
                 } else {
-                    Log.e(TAG, "recaptcha_site_key resource string is blank.")
+                    val msg = "recaptcha_site_key está vacío en firebase_applet_config.xml."
+                    Log.e(TAG, msg)
+                    msg
                 }
             } else {
-                Log.e(TAG, "recaptcha_site_key string resource not found in package.")
+                val msg = "No se encontró recaptcha_site_key en recursos."
+                Log.e(TAG, msg)
+                msg
             }
         }
-    } catch (e: Exception) {
+    } catch (e: Throwable) {
+        val msg = "App Check: ${e.message ?: e::class.java.simpleName}"
         Log.e(TAG, "Failed to initialize Firebase App Check", e)
+        msg
     }
 }

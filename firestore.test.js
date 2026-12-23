@@ -157,5 +157,58 @@ test('Firestore security rules for Construction Map users & separated profiles',
     await assertFails(bobDb.doc('users/alice/profiles/CLIENTE').get());
     await assertFails(bobDb.doc('users/alice/profiles/CONTRATISTA').get());
     await assertFails(bobDb.doc('users/alice/profiles/CLIENTE').delete());
+    await assertFails(bobDb.doc('users/alice/posts/p1').get());
+  });
+
+  await t.test('owner posts accept permanent https:// downloadUrl and reject blob: URLs', async () => {
+    const aliceDb = testEnv.authenticatedContext('alice', { email: 'alice@example.com' }).firestore();
+    const bobDb = testEnv.authenticatedContext('bob', { email: 'bob@example.com' }).firestore();
+
+    await assertSucceeds(
+      aliceDb.doc('users/alice/posts/p1').set({
+        userId: 'alice',
+        authorName: 'Alice Garza',
+        authorRole: 'CONTRATISTA',
+        type: 'REEL',
+        title: 'Avance de losa',
+        description: 'Colado en San Patricio',
+        mediaUrl: 'https://firebasestorage.googleapis.com/v0/b/gen-lang-client-0405906288.firebasestorage.app/o/p1.mp4?alt=media',
+        mimeType: 'video/mp4',
+        zoneName: 'San Patricio',
+        isVideo: true,
+        durationSec: 18,
+        likes: 0,
+        views: 1,
+        createdAt: validPastTime(),
+        updatedAt: validPastTime(),
+      })
+    );
+
+    await assertFails(
+      aliceDb.doc('users/alice/posts/p_blob').set({
+        userId: 'alice',
+        authorName: 'Alice Garza',
+        authorRole: 'CONTRATISTA',
+        type: 'POST',
+        title: 'Foto temporal',
+        mediaUrl: 'blob:http://localhost/1234',
+        isVideo: false,
+        createdAt: validPastTime(),
+        updatedAt: validPastTime(),
+      })
+    );
+
+    await assertFails(
+      bobDb.doc('users/alice/posts/p2').set({
+        userId: 'alice',
+        authorName: 'Bob',
+        authorRole: 'CLIENTE',
+        type: 'POST',
+        mediaUrl: 'https://example.com/x.jpg',
+        isVideo: false,
+        createdAt: validPastTime(),
+        updatedAt: validPastTime(),
+      })
+    );
   });
 });

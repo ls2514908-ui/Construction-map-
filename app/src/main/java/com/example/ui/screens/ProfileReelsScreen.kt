@@ -1,14 +1,13 @@
 package com.example.ui.screens
 
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -36,27 +35,24 @@ fun ProfileReelsScreen(
     onSelectContractor: (String) -> Unit,
     onWhatsappClick: (String) -> Unit,
     onScheduleVisit: (ContractorProfile) -> Unit,
-    onUploadMedia: (contractorId: String, isReel: Boolean, title: String, uri: String?) -> Unit,
+    onPublishMediaPost: (MediaPostType, String, String, String, Boolean, (Boolean) -> Unit) -> Unit,
+    onDeleteMediaPost: (UserMediaPost) -> Unit,
+    onClearMediaErrors: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val isProMode = state.role != AppRole.CLIENTE
     val pro = state.selectedContractor ?: state.contractors.firstOrNull()
-    var subTab by remember(isProMode) { mutableIntStateOf(0) } // 0 = Reels, 1 = Portafolio, 2 = Estadísticas (Pro only)
-    var showUploadDialog by remember { mutableStateOf(false) }
-    var uploadIsReel by remember { mutableStateOf(true) }
-    var uploadTitle by remember { mutableStateOf("") }
-    var pickedUri by remember { mutableStateOf<String?>(null) }
-
-    val photoPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) {
-            pickedUri = uri.toString()
-        }
-    }
+    var subTab by remember(isProMode) { mutableIntStateOf(0) } // 0 = Publicaciones, 1 = Videos, 2 = Reels, 3 = Studio Stats (Pro only)
+    var showComposer by remember { mutableStateOf(false) }
+    var composerInitialType by remember { mutableStateOf(MediaPostType.REEL) }
+    var viewingPost by remember { mutableStateOf<UserMediaPost?>(null) }
 
     if (pro == null) return
+
+    val userPhotos = remember(state.userPosts) { state.userPosts.filter { it.type == MediaPostType.POST } }
+    val userVideos = remember(state.userPosts) { state.userPosts.filter { it.type == MediaPostType.VIDEO } }
+    val userReels = remember(state.userPosts) { state.userPosts.filter { it.type == MediaPostType.REEL } }
 
     LazyColumn(
         modifier = modifier
@@ -65,6 +61,34 @@ fun ProfileReelsScreen(
         contentPadding = PaddingValues(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // Horizontal quick selector between contractors/architects
+        if (state.contractors.size > 1) {
+            item {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    state.contractors.forEach { c ->
+                        FilterChip(
+                            selected = c.id == pro.id,
+                            onClick = { onSelectContractor(c.id) },
+                            label = { Text(c.businessName.take(18), maxLines = 1) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = if (c.isArchitect) Icons.Rounded.Architecture else Icons.Rounded.Engineering,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        )
+                    }
+                }
+            }
+        }
+
         // Profile Header (Instagram + Business Studio aesthetic)
         item {
             ArchitecturalCard {
@@ -75,7 +99,7 @@ fun ProfileReelsScreen(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(72.dp)
+                            .size(76.dp)
                             .clip(CircleShape)
                             .border(2.5.dp, if (pro.quarantined) AlertCrimson else EmeraldVerified, CircleShape)
                     ) {
@@ -132,10 +156,10 @@ fun ProfileReelsScreen(
                         .padding(vertical = 10.dp),
                     horizontalArrangement = Arrangement.SpaceEvenly
                 ) {
-                    StatCell(String.format("%.2f ★", pro.rating), "Reputación")
+                    StatCell("${pro.portfolio.size + pro.reels.size + state.userPosts.size}", "Posts")
                     StatCell("${pro.completedWorks}", "Obras")
-                    StatCell("${pro.reelViewsTotal / 1000}.${(pro.reelViewsTotal % 1000) / 100}k", "Vistas Reels")
-                    StatCell("${pro.whatsappClicksTotal}", "Clics WA")
+                    StatCell(String.format("%.2f ★", pro.rating), "Reputación")
+                    StatCell("${pro.reelViewsTotal / 1000}.${(pro.reelViewsTotal % 1000) / 100}k", "Vistas")
                 }
 
                 Spacer(modifier = Modifier.height(10.dp))
@@ -182,22 +206,62 @@ fun ProfileReelsScreen(
             }
         }
 
-        // Sub-tabs: Reels | Portafolio Verificado | Estadísticas Studio
+        // Visible Upload Error Banner if Firebase Storage / Firestore failed
+        if (!state.mediaErrorMessage.isNullOrBlank()) {
+            item {
+                Surface(
+                    color = WarningAmberContainer,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("reels_media_error_banner")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Rounded.CloudOff, contentDescription = null, tint = WarningAmber, modifier = Modifier.size(18.dp))
+                        Text(
+                            text = state.mediaErrorMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = GraphiteDeep,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(onClick = onClearMediaErrors) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Cerrar aviso", tint = GraphiteDeep, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+            }
+        }
+
+        // Sub-tabs: Publicaciones | Videos | Reels | (Studio Stats solo Pro)
         item {
-            TabRow(
-                selectedTabIndex = subTab,
+            val visibleSubTabs = if (isProMode) {
+                listOf(
+                    "Publicaciones (${pro.portfolio.size + userPhotos.size})",
+                    "Videos (${userVideos.size})",
+                    "Reels (${pro.reels.size + userReels.size})",
+                    "Studio Stats"
+                )
+            } else {
+                listOf(
+                    "Publicaciones (${pro.portfolio.size + userPhotos.size})",
+                    "Videos (${userVideos.size})",
+                    "Reels (${pro.reels.size + userReels.size})"
+                )
+            }
+            val safeSubTab = subTab.coerceIn(0, visibleSubTabs.lastIndex)
+            ScrollableTabRow(
+                selectedTabIndex = safeSubTab,
                 containerColor = PureSurface,
                 contentColor = CopperPrimary,
+                edgePadding = 8.dp,
                 modifier = Modifier
                     .clip(RoundedCornerShape(12.dp))
                     .border(1.dp, SubtleOutline, RoundedCornerShape(12.dp))
             ) {
-                val visibleSubTabs = if (isProMode) {
-                    listOf("Reels (${pro.reels.size})", "Portafolio", "Studio Stats")
-                } else {
-                    listOf("Reels (${pro.reels.size})", "Portafolio Verificado")
-                }
-                val safeSubTab = subTab.coerceIn(0, visibleSubTabs.lastIndex)
                 visibleSubTabs.forEachIndexed { idx, label ->
                     Tab(
                         selected = safeSubTab == idx,
@@ -215,65 +279,77 @@ fun ProfileReelsScreen(
             }
         }
 
-        when (if (isProMode) subTab else subTab.coerceIn(0, 1)) {
-            0 -> {
-                if (isProMode) {
-                    item {
-                        OutlinedButton(
-                            onClick = {
-                                uploadIsReel = true
-                                uploadTitle = ""
-                                pickedUri = null
-                                showUploadDialog = true
-                            },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .testTag("upload_reel_button"),
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Icon(Icons.Rounded.VideoLibrary, contentDescription = null)
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Subir nuevo Reel / foto de obra (offline-first)")
+        // Upload CTA on content tabs (accessible to test uploads immediately)
+        val activeIdx = if (isProMode) subTab.coerceIn(0, 3) else subTab.coerceIn(0, 2)
+        if (activeIdx in 0..2) {
+            item {
+                OutlinedButton(
+                    onClick = {
+                        onClearMediaErrors()
+                        composerInitialType = when (activeIdx) {
+                            0 -> MediaPostType.POST
+                            1 -> MediaPostType.VIDEO
+                            else -> MediaPostType.REEL
                         }
-                    }
-                }
-                if (pro.reels.isEmpty()) {
-                    item {
-                        EmptySectionCard(
-                            icon = Icons.Rounded.VideoLibrary,
-                            title = "Aún no hay Reels publicados",
-                            subtitle = "Comparte avances cortos de obra en Saltillo para aumentar clics a WhatsApp."
-                        )
-                    }
-                } else {
-                    items(pro.reels, key = { it.id }) { reel ->
-                        ReelShowcaseCard(reel = reel, ownerName = pro.businessName)
-                    }
+                        showComposer = true
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("upload_reel_button"),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(
+                        when (activeIdx) {
+                            0 -> Icons.Rounded.AddPhotoAlternate
+                            1 -> Icons.Rounded.Videocam
+                            else -> Icons.Rounded.VideoLibrary
+                        },
+                        contentDescription = null
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        when (activeIdx) {
+                            0 -> "Publicar foto o avance de obra"
+                            1 -> "Subir video (MP4 / WEBM / MOV)"
+                            else -> "Subir Reel vertical de obra"
+                        }
+                    )
                 }
             }
-            1 -> {
-                if (isProMode) {
+        }
+
+        when (activeIdx) {
+            0 -> {
+                if (userPhotos.isNotEmpty()) {
                     item {
-                        OutlinedButton(
-                            onClick = {
-                                uploadIsReel = false
-                                uploadTitle = ""
-                                pickedUri = null
-                                showUploadDialog = true
-                            },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp),
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Icon(Icons.Rounded.AddPhotoAlternate, contentDescription = null)
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Agregar foto de referencia al portafolio")
+                        Text(
+                            text = "Mis publicaciones subidas",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                            color = GraphiteMuted
+                        )
+                    }
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            userPhotos.chunked(3).forEach { rowItems ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    rowItems.forEach { post ->
+                                        MediaGridTile(
+                                            post = post,
+                                            onClick = { viewingPost = post },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                    repeat(3 - rowItems.size) { Spacer(modifier = Modifier.weight(1f)) }
+                                }
+                            }
                         }
                     }
                 }
-                if (pro.portfolio.isEmpty()) {
+                if (pro.portfolio.isEmpty() && userPhotos.isEmpty()) {
                     item {
                         EmptySectionCard(
                             icon = Icons.Rounded.PhotoLibrary,
@@ -283,11 +359,94 @@ fun ProfileReelsScreen(
                     }
                 } else {
                     items(pro.portfolio, key = { it.id }) { item ->
-                        PortfolioCard(item = item)
+                        PortfolioCard(
+                            item = item,
+                            onClick = {
+                                viewingPost = UserMediaPost(
+                                    id = item.id,
+                                    authorName = pro.businessName,
+                                    authorRole = if (pro.isArchitect) AppRole.ARQUITECTO else AppRole.CONTRATISTA,
+                                    type = MediaPostType.POST,
+                                    title = item.title,
+                                    description = "Antes: ${item.beforeSummary}\nDespués: ${item.afterSummary}",
+                                    mediaUrl = item.mediaUrl.orEmpty(),
+                                    localPath = item.customPhotoUri,
+                                    resKey = item.imageResKey,
+                                    isVideo = item.isVideo,
+                                    zoneName = item.zoneName,
+                                    syncState = item.syncState,
+                                    uploadError = item.uploadError
+                                )
+                            }
+                        )
+                    }
+                }
+            }
+            1 -> {
+                if (userVideos.isEmpty()) {
+                    item {
+                        EmptySectionCard(
+                            icon = Icons.Rounded.Videocam,
+                            title = "Aún no hay videos subidos",
+                            subtitle = "Sube recorridos MP4, WEBM o MOV con reproductor integrado (play/pause y volumen)."
+                        )
+                    }
+                } else {
+                    items(userVideos, key = { it.id }) { post ->
+                        UploadedMediaShowcaseCard(
+                            post = post,
+                            onClick = { viewingPost = post }
+                        )
                     }
                 }
             }
             2 -> {
+                if (userReels.isNotEmpty()) {
+                    items(userReels, key = { it.id }) { post ->
+                        UploadedMediaShowcaseCard(
+                            post = post,
+                            onClick = { viewingPost = post }
+                        )
+                    }
+                }
+                if (pro.reels.isEmpty() && userReels.isEmpty()) {
+                    item {
+                        EmptySectionCard(
+                            icon = Icons.Rounded.VideoLibrary,
+                            title = "Aún no hay Reels publicados",
+                            subtitle = "Comparte avances cortos verticales en Saltillo para aumentar clics a WhatsApp."
+                        )
+                    }
+                } else {
+                    items(pro.reels, key = { it.id }) { reel ->
+                        ReelShowcaseCard(
+                            reel = reel,
+                            ownerName = pro.businessName,
+                            onClick = {
+                                viewingPost = UserMediaPost(
+                                    id = reel.id,
+                                    authorName = pro.businessName,
+                                    authorRole = if (pro.isArchitect) AppRole.ARQUITECTO else AppRole.CONTRATISTA,
+                                    type = MediaPostType.REEL,
+                                    title = reel.title,
+                                    description = "${reel.views} vistas · ${reel.likes} me gusta",
+                                    mediaUrl = reel.mediaUrl.orEmpty(),
+                                    localPath = reel.customPhotoUri,
+                                    resKey = reel.imageResKey,
+                                    isVideo = reel.isVideo,
+                                    zoneName = reel.zoneName,
+                                    durationSec = reel.durationSec,
+                                    views = reel.views,
+                                    likes = reel.likes,
+                                    syncState = reel.syncState,
+                                    uploadError = reel.uploadError
+                                )
+                            }
+                        )
+                    }
+                }
+            }
+            3 -> {
                 item {
                     ArchitecturalCard {
                         RevenueBarChart(metrics = pro.monthlyMetrics)
@@ -301,7 +460,7 @@ fun ProfileReelsScreen(
                 item {
                     ArchitecturalCard {
                         Text(
-                            text = "Conversión Comercial (YouTube Studio)",
+                            text = "Conversión Comercial (Studio)",
                             style = MaterialTheme.typography.titleSmall,
                             color = GraphiteDeep
                         )
@@ -342,53 +501,40 @@ fun ProfileReelsScreen(
         item { Spacer(modifier = Modifier.height(12.dp)) }
     }
 
-    if (showUploadDialog) {
-        AlertDialog(
-            onDismissRequest = { showUploadDialog = false },
-            title = { Text(if (uploadIsReel) "Publicar Reel de obra" else "Agregar al portafolio") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = uploadTitle,
-                        onValueChange = { uploadTitle = it },
-                        label = { Text("Descripción corta") },
-                        placeholder = { Text("Ej. Colado en San Patricio") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedButton(
-                        onClick = {
-                            photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                    ) {
-                        Icon(Icons.Rounded.PhotoCamera, contentDescription = null)
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(if (pickedUri != null) "Foto seleccionada ✓" else "Elegir foto de galería")
+    if (showComposer) {
+        MediaComposerDialog(
+            initialType = composerInitialType,
+            isUploading = state.isMediaUploading,
+            uploadProgress = state.mediaUploadProgress,
+            errorBanner = state.mediaErrorMessage,
+            onClearError = onClearMediaErrors,
+            onPublish = { type, title, desc, uri, isVid ->
+                onPublishMediaPost(type, title, desc, uri, isVid) { saved ->
+                    if (saved) {
+                        subTab = when (type) {
+                            MediaPostType.POST -> 0
+                            MediaPostType.VIDEO -> 1
+                            MediaPostType.REEL -> 2
+                        }
+                        showComposer = false
                     }
-                    Text(
-                        text = "Si no tienes señal, se guarda localmente en Room y se sincroniza automáticamente.",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = GraphiteMuted
-                    )
                 }
             },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        onUploadMedia(pro.id, uploadIsReel, uploadTitle, pickedUri)
-                        showUploadDialog = false
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = CopperPrimary)
-                ) {
-                    Text("Guardar")
-                }
+            onDismiss = { showComposer = false }
+        )
+    }
+
+    val selectedPost = viewingPost
+    if (selectedPost != null) {
+        val isUserOwned = state.userPosts.any { it.id == selectedPost.id }
+        MediaPostViewerDialog(
+            post = selectedPost,
+            canDelete = isUserOwned,
+            onDelete = {
+                onDeleteMediaPost(it)
+                viewingPost = null
             },
-            dismissButton = {
-                TextButton(onClick = { showUploadDialog = false }) { Text("Cancelar") }
-            }
+            onDismiss = { viewingPost = null }
         )
     }
 }
@@ -396,23 +542,81 @@ fun ProfileReelsScreen(
 @Composable
 private fun StatCell(value: String, label: String) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(text = value, style = MaterialTheme.typography.titleMedium, color = GraphiteDeep)
+        Text(text = value, style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold), color = GraphiteDeep)
         Text(text = label, style = MaterialTheme.typography.labelSmall, color = GraphiteMuted)
     }
 }
 
 @Composable
-private fun ReelShowcaseCard(reel: ReelItem, ownerName: String) {
+private fun UploadedMediaShowcaseCard(
+    post: UserMediaPost,
+    onClick: () -> Unit
+) {
+    ArchitecturalCard {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(if (post.type == MediaPostType.REEL) 300.dp else 210.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color.Black)
+                .clickable(onClick = onClick)
+        ) {
+            if (post.isVideo) {
+                VideoReelPlayerView(
+                    mediaUrl = post.mediaUrl,
+                    localPath = post.localPath,
+                    autoPlay = false,
+                    looping = post.type == MediaPostType.REEL,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                PersistentMediaImage(
+                    mediaUrl = post.mediaUrl,
+                    localPath = post.localPath,
+                    resKey = post.resKey,
+                    contentDescription = post.title,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+            StatusBadge(
+                text = when (post.syncState) {
+                    SyncState.SYNCED -> "${post.type.label} · Nube OK"
+                    SyncState.PENDING_SYNC -> "${post.type.label} · Pend. Firestore"
+                    SyncState.LOCAL_ONLY -> "${post.type.label} · Solo local"
+                },
+                containerColor = if (post.syncState == SyncState.SYNCED) EmeraldVerified else WarningAmber,
+                contentColor = Color.White,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(10.dp)
+            )
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        Text(text = post.title.ifBlank { post.type.label }, style = MaterialTheme.typography.titleMedium, color = GraphiteDeep)
+        if (post.description.isNotBlank()) {
+            Text(text = post.description, style = MaterialTheme.typography.bodySmall, color = GraphiteMuted)
+        }
+        if (!post.uploadError.isNullOrBlank()) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(text = post.uploadError, style = MaterialTheme.typography.labelSmall, color = AlertCrimson)
+        }
+    }
+}
+
+@Composable
+private fun ReelShowcaseCard(reel: ReelItem, ownerName: String, onClick: () -> Unit) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .height(290.dp)
             .clip(RoundedCornerShape(18.dp))
             .border(1.dp, SubtleOutline, RoundedCornerShape(18.dp))
+            .clickable(onClick = onClick)
     ) {
-        ProjectArtwork(
+        PersistentMediaImage(
+            mediaUrl = reel.mediaUrl,
+            localPath = reel.customPhotoUri,
             resKey = reel.imageResKey,
-            customUri = reel.customPhotoUri,
             contentDescription = reel.title,
             modifier = Modifier.fillMaxSize()
         )
@@ -459,17 +663,18 @@ private fun ReelShowcaseCard(reel: ReelItem, ownerName: String) {
 }
 
 @Composable
-private fun PortfolioCard(item: PortfolioItem) {
-    ArchitecturalCard {
+private fun PortfolioCard(item: PortfolioItem, onClick: () -> Unit) {
+    ArchitecturalCard(modifier = Modifier.clickable(onClick = onClick)) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(175.dp)
                 .clip(RoundedCornerShape(12.dp))
         ) {
-            ProjectArtwork(
+            PersistentMediaImage(
+                mediaUrl = item.mediaUrl,
+                localPath = item.customPhotoUri,
                 resKey = item.imageResKey,
-                customUri = item.customPhotoUri,
                 contentDescription = item.title,
                 modifier = Modifier.fillMaxSize()
             )

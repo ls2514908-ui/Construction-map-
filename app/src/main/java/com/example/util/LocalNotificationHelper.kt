@@ -62,11 +62,12 @@ object LocalNotificationHelper {
             AlertCategory.PAYMENT_CONFIRMED -> CHANNEL_PAYMENTS
             AlertCategory.DISPUTE_48H -> CHANNEL_DISPUTES
             AlertCategory.SYSTEM_SYNC -> CHANNEL_SYNC
+            AlertCategory.MESSAGE, AlertCategory.COMMENT, AlertCategory.FOLLOWER -> CHANNEL_PAYMENTS
         }
         val priority = when (alert.category) {
             AlertCategory.GPS_ARRIVAL, AlertCategory.DISPUTE_48H -> NotificationCompat.PRIORITY_HIGH
-            AlertCategory.PAYMENT_CONFIRMED -> NotificationCompat.PRIORITY_DEFAULT
-            AlertCategory.SYSTEM_SYNC -> NotificationCompat.PRIORITY_LOW
+            AlertCategory.PAYMENT_CONFIRMED, AlertCategory.MESSAGE, AlertCategory.COMMENT -> NotificationCompat.PRIORITY_DEFAULT
+            AlertCategory.SYSTEM_SYNC, AlertCategory.FOLLOWER -> NotificationCompat.PRIORITY_LOW
         }
 
         val launchIntent = Intent(context, MainActivity::class.java).apply {

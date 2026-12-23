@@ -12,15 +12,19 @@ import com.example.data.remote.AccountType
 import com.example.data.remote.AiAppealVerdict
 import com.example.data.remote.AiArbiterService
 import com.example.data.remote.AiDisputeVerdict
+import com.example.data.remote.MediaUploadRepository
+import com.example.data.remote.MediaUploadResult
 import com.example.data.remote.PendingProfileOnboarding
 import com.example.data.remote.RoleProfileDoc
 import com.example.data.remote.UserAccountDoc
+import com.example.data.remote.UserPostDoc
 import com.example.data.remote.UserProfileRepository
 import com.example.util.LocalNotificationHelper
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 import java.util.UUID
 import kotlin.math.hypot
 
@@ -77,9 +81,16 @@ data class MainUiState(
     // Authenticated account & separated Firestore profiles
     val userAccount: UserAccountDoc? = null,
     val roleProfiles: Map<AccountType, RoleProfileDoc> = emptyMap(),
+    val localProfilePhotoPaths: Map<AccountType, String> = emptyMap(),
     val activeAccountType: AccountType = AccountType.CLIENTE,
     val googleEmail: String = "",
     val isProfileSaving: Boolean = false,
+    // Persistent User Media (Photos, Videos, Reels)
+    val userPosts: List<UserMediaPost> = emptyList(),
+    val isMediaUploading: Boolean = false,
+    val mediaUploadProgress: Float = 0f,
+    val mediaErrorMessage: String? = null,
+    val profilePhotoError: String? = null,
     // AI-only autonomous arbiter state (no human admin)
     val showAiArbitrationSheet: Boolean = false,
     val aiArbitrationProjectId: String? = null,
@@ -87,7 +98,8 @@ data class MainUiState(
     val isAiEvaluating: Boolean = false,
     val lastAiDisputeVerdict: AiDisputeVerdict? = null,
     val lastAiAppealVerdict: AiAppealVerdict? = null,
-    val aiErrorMessage: String? = null
+    val aiErrorMessage: String? = null,
+    val startupError: String? = null
 ) {
     val selectedContractor: ContractorProfile?
         get() = contractors.firstOrNull { it.id == selectedContractorId } ?: contractors.firstOrNull()
@@ -121,112 +133,186 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val db = AppDatabase.getInstance(application)
     private val networkMonitor = NetworkMonitor(application)
     private val repository = ConstructionRepository(db.dao(), networkMonitor)
-    private val profileRepository = UserProfileRepository(application)
-    private val aiArbiter = AiArbiterService()
+    // Lazy so Firebase Firestore / Storage / AI Logic are never instantiated during initial map preview render
+    private val profileRepository by lazy { UserProfileRepository(getApplication()) }
+    private val mediaRepository by lazy { MediaUploadRepository(getApplication()) }
+    private val aiArbiter by lazy { AiArbiterService() }
 
-    private val _uiState = MutableStateFlow(MainUiState())
+    private val _uiState = MutableStateFlow(
+        MainUiState(
+            zones = SeedData.saltilloZones,
+            tabulador = SeedData.tabuladorItems,
+            contractors = SeedData.contractors,
+            projects = SeedData.initialProjects,
+            clientContacts = SeedData.clientContacts,
+            alerts = SeedData.initialAlerts,
+            offlineStatus = OfflineStatusSummary(
+                cachedZonesCount = SeedData.saltilloZones.size,
+                cachedContactsCount = SeedData.contractors.size + SeedData.clientContacts.size,
+                cachedProjectsCount = SeedData.initialProjects.size
+            )
+        )
+    )
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
     private var hasPromptedTerms = false
     private var bannerDismissJob: Job? = null
     private var disputeTickerJob: Job? = null
     private var accountObserverJob: Job? = null
     private var profilesObserverJob: Job? = null
+    private var postsObserverJob: Job? = null
     private var currentObservedUid: String? = null
     private val notifiedDisputeThresholds = mutableMapOf<String, MutableSet<String>>()
 
     init {
-        LocalNotificationHelper.ensureChannels(application)
+        try {
+            LocalNotificationHelper.ensureChannels(application)
+        } catch (e: Throwable) {
+            reportStartupError("Notificaciones: ${e.message ?: e::class.java.simpleName}")
+        }
         viewModelScope.launch {
-            repository.ensureSeeded()
+            try {
+                repository.ensureSeeded()
+            } catch (e: Throwable) {
+                reportStartupError("Base de datos local: ${e.message ?: e::class.java.simpleName}")
+            }
         }
         observeStreams()
         startDisputeCountdownTicker()
     }
 
+    fun reportStartupError(message: String) {
+        _uiState.update { it.copy(startupError = message) }
+    }
+
+    fun clearStartupError() {
+        _uiState.update { it.copy(startupError = null) }
+    }
+
     private fun observeStreams() {
         viewModelScope.launch {
-            repository.zones.collect { zones ->
-                _uiState.update {
-                    it.copy(
-                        zones = zones,
-                        offlineStatus = it.offlineStatus.copy(cachedZonesCount = zones.size)
-                    )
+            try {
+                repository.zones.collect { zones ->
+                    if (zones.isNotEmpty()) {
+                        _uiState.update {
+                            it.copy(
+                                zones = zones,
+                                offlineStatus = it.offlineStatus.copy(cachedZonesCount = zones.size)
+                            )
+                        }
+                    }
                 }
+            } catch (e: Throwable) {
+                reportStartupError("Error cargando zonas: ${e.message ?: e::class.java.simpleName}")
             }
         }
         viewModelScope.launch {
-            repository.tabulador.collect { items ->
-                _uiState.update { it.copy(tabulador = items) }
-            }
-        }
-        viewModelScope.launch {
-            repository.contractors.collect { pros ->
-                _uiState.update {
-                    it.copy(
-                        contractors = pros,
-                        offlineStatus = it.offlineStatus.copy(cachedContactsCount = pros.size + it.clientContacts.size)
-                    )
+            try {
+                repository.tabulador.collect { items ->
+                    if (items.isNotEmpty()) {
+                        _uiState.update { it.copy(tabulador = items) }
+                    }
                 }
-            }
+            } catch (_: Throwable) { }
         }
         viewModelScope.launch {
-            repository.clientContacts.collect { clients ->
-                _uiState.update {
-                    it.copy(
-                        clientContacts = clients,
-                        offlineStatus = it.offlineStatus.copy(cachedContactsCount = it.contractors.size + clients.size)
-                    )
+            try {
+                repository.contractors.collect { pros ->
+                    if (pros.isNotEmpty()) {
+                        _uiState.update {
+                            it.copy(
+                                contractors = pros,
+                                offlineStatus = it.offlineStatus.copy(cachedContactsCount = pros.size + it.clientContacts.size)
+                            )
+                        }
+                    }
                 }
+            } catch (e: Throwable) {
+                reportStartupError("Error cargando perfiles: ${e.message ?: e::class.java.simpleName}")
             }
         }
         viewModelScope.launch {
-            repository.projects.collect { projects ->
-                _uiState.update {
-                    it.copy(
-                        projects = projects,
-                        offlineStatus = it.offlineStatus.copy(cachedProjectsCount = projects.size)
-                    )
+            try {
+                repository.clientContacts.collect { clients ->
+                    if (clients.isNotEmpty()) {
+                        _uiState.update {
+                            it.copy(
+                                clientContacts = clients,
+                                offlineStatus = it.offlineStatus.copy(cachedContactsCount = it.contractors.size + clients.size)
+                            )
+                        }
+                    }
                 }
-            }
+            } catch (_: Throwable) { }
         }
         viewModelScope.launch {
-            repository.allSyncQueue.collect { all ->
-                val pending = all.count { it.status != "SYNCED" }
-                _uiState.update {
-                    it.copy(
-                        syncQueue = all,
-                        offlineStatus = it.offlineStatus.copy(pendingQueueCount = pending)
-                    )
+            try {
+                repository.projects.collect { projects ->
+                    if (projects.isNotEmpty()) {
+                        _uiState.update {
+                            it.copy(
+                                projects = projects,
+                                offlineStatus = it.offlineStatus.copy(cachedProjectsCount = projects.size)
+                            )
+                        }
+                    }
                 }
-            }
+            } catch (_: Throwable) { }
         }
         viewModelScope.launch {
-            repository.metaMap.collect { meta ->
-                val accepted = meta[ConstructionRepository.KEY_TERMS_ACCEPTED]?.toBoolean() ?: false
-                val simOffline = meta[ConstructionRepository.KEY_SIMULATED_OFFLINE]?.toBoolean() ?: false
-                val lastSync = meta[ConstructionRepository.KEY_LAST_SYNC]?.toLongOrNull() ?: 0L
-                val version = meta[ConstructionRepository.KEY_MAP_VERSION] ?: "v2.4-saltillo"
-                val osNotif = meta[ConstructionRepository.KEY_OS_NOTIF_ENABLED]?.toBoolean() ?: false
-                _uiState.update {
-                    val shouldPrompt = !accepted && !hasPromptedTerms
-                    if (shouldPrompt) hasPromptedTerms = true
-                    it.copy(
-                        termsAccepted = accepted,
-                        showTermsDialog = if (shouldPrompt) true else it.showTermsDialog,
-                        osNotificationsEnabled = osNotif && LocalNotificationHelper.hasNotificationPermission(getApplication()),
-                        offlineStatus = it.offlineStatus.copy(
-                            simulatedOffline = simOffline,
-                            lastSyncedAtMillis = lastSync,
-                            mapCacheVersion = version
+            try {
+                repository.allSyncQueue.collect { all ->
+                    val pending = all.count { it.status != "SYNCED" }
+                    _uiState.update {
+                        it.copy(
+                            syncQueue = all,
+                            offlineStatus = it.offlineStatus.copy(pendingQueueCount = pending)
                         )
-                    )
+                    }
                 }
+            } catch (_: Throwable) { }
+        }
+        viewModelScope.launch {
+            try {
+                repository.metaMap.collect { meta ->
+                    val accepted = meta[ConstructionRepository.KEY_TERMS_ACCEPTED]?.toBoolean() ?: false
+                    val simOffline = meta[ConstructionRepository.KEY_SIMULATED_OFFLINE]?.toBoolean() ?: false
+                    val lastSync = meta[ConstructionRepository.KEY_LAST_SYNC]?.toLongOrNull() ?: 0L
+                    val version = meta[ConstructionRepository.KEY_MAP_VERSION] ?: "v2.4-saltillo"
+                    val osNotif = meta[ConstructionRepository.KEY_OS_NOTIF_ENABLED]?.toBoolean() ?: false
+                    _uiState.update {
+                        it.copy(
+                            termsAccepted = accepted,
+                            osNotificationsEnabled = osNotif && LocalNotificationHelper.hasNotificationPermission(getApplication()),
+                            offlineStatus = it.offlineStatus.copy(
+                                simulatedOffline = simOffline,
+                                lastSyncedAtMillis = lastSync,
+                                mapCacheVersion = version
+                            )
+                        )
+                    }
+                }
+            } catch (_: Throwable) { }
+        }
+        viewModelScope.launch {
+            try {
+                repository.alerts.collect { list ->
+                    _uiState.update { it.copy(alerts = list) }
+                }
+            } catch (_: Throwable) { }
+        }
+        viewModelScope.launch {
+            try {
+                repository.userPosts.collect { posts ->
+                    _uiState.update { it.copy(userPosts = posts) }
+                }
+            } catch (e: Throwable) {
+                reportStartupError("Error cargando publicaciones: ${e.message ?: e::class.java.simpleName}")
             }
         }
         viewModelScope.launch {
-            repository.alerts.collect { list ->
-                _uiState.update { it.copy(alerts = list) }
-            }
+            try {
+                loadLocalProfileBackups()
+            } catch (_: Throwable) { }
         }
         viewModelScope.launch {
             networkMonitor.isOnline.collect { online ->
@@ -254,49 +340,125 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         accountObserverJob?.cancel()
         profilesObserverJob?.cancel()
+        postsObserverJob?.cancel()
 
         accountObserverJob = viewModelScope.launch {
-            profileRepository.observeAccount(uid).collect { account ->
-                if (account != null) {
-                    val accountType = account.accountTypeEnum
-                    val nextRole = accountType.toAppRole()
-                    val allowedTabs = tabsForRole(nextRole)
-                    _uiState.update { current ->
-                        current.copy(
-                            userAccount = account,
-                            activeAccountType = accountType,
-                            role = nextRole,
-                            selectedZoneId = account.zoneId.ifBlank { current.selectedZoneId },
-                            selectedTab = if (current.selectedTab in allowedTabs) current.selectedTab else MainTab.MAPA
-                        )
+            try {
+                profileRepository.observeAccount(uid).collect { account ->
+                    if (account != null) {
+                        val accountType = account.accountTypeEnum
+                        val nextRole = accountType.toAppRole()
+                        val allowedTabs = tabsForRole(nextRole)
+                        _uiState.update { current ->
+                            val resolved = resolveCanonicalZone(current.zones, account.zoneId, account.zoneName)
+                            val nextZoneId = resolved?.id ?: current.selectedZoneId
+                            val nextZoneName = resolved?.name ?: current.quoteDraft.zoneName
+                            current.copy(
+                                userAccount = account,
+                                activeAccountType = accountType,
+                                role = nextRole,
+                                selectedZoneId = nextZoneId,
+                                quoteDraft = current.quoteDraft.copy(zoneName = nextZoneName),
+                                selectedTab = if (current.selectedTab in allowedTabs) current.selectedTab else MainTab.MAPA
+                            )
+                        }
                     }
                 }
+            } catch (e: Throwable) {
+                reportStartupError("Cuenta Firestore: ${e.message ?: e::class.java.simpleName}")
             }
         }
         profilesObserverJob = viewModelScope.launch {
-            profileRepository.observeProfiles(uid).collect { profiles ->
-                _uiState.update { it.copy(roleProfiles = profiles) }
+            try {
+                profileRepository.observeProfiles(uid).collect { profiles ->
+                    if (profiles.isNotEmpty()) {
+                        _uiState.update { current ->
+                            val merged = current.roleProfiles + profiles
+                            val activeProfile = merged[current.activeAccountType]
+                            val resolved = if (activeProfile != null) {
+                                resolveCanonicalZone(current.zones, activeProfile.zoneId, activeProfile.zoneName)
+                            } else null
+                            current.copy(
+                                roleProfiles = merged,
+                                selectedZoneId = resolved?.id ?: current.selectedZoneId,
+                                quoteDraft = if (resolved != null) current.quoteDraft.copy(zoneName = resolved.name) else current.quoteDraft
+                            )
+                        }
+                        val activeProfile = _uiState.value.roleProfiles[_uiState.value.activeAccountType]
+                        if (activeProfile != null && activeProfile.typeEnum.isContractorSide) {
+                            syncActiveProPinWithZone(activeProfile.typeEnum.toAppRole(), activeProfile.zoneId, activeProfile.zoneName)
+                        }
+                    }
+                }
+            } catch (e: Throwable) {
+                reportStartupError("Perfiles Firestore: ${e.message ?: e::class.java.simpleName}")
+            }
+        }
+        postsObserverJob = viewModelScope.launch {
+            try {
+                profileRepository.observePosts(uid).collect { cloudPosts ->
+                    if (cloudPosts.isNotEmpty()) {
+                        val domainPosts = cloudPosts.mapNotNull { doc ->
+                            if (doc.mediaUrl.isBlank() || MediaUploadRepository.isTemporaryBlobUrl(doc.mediaUrl)) return@mapNotNull null
+                            val existingLocal = _uiState.value.userPosts.firstOrNull { it.id == doc.id }?.localPath
+                            UserMediaPost(
+                                id = doc.id,
+                                ownerId = doc.userId.ifBlank { uid },
+                                authorName = doc.authorName,
+                                authorRole = AccountType.fromString(doc.authorRole).toAppRole(),
+                                type = runCatching { MediaPostType.valueOf(doc.type) }.getOrDefault(MediaPostType.POST),
+                                title = doc.title,
+                                description = doc.description,
+                                mediaUrl = doc.mediaUrl,
+                                localPath = existingLocal,
+                                mimeType = doc.mimeType,
+                                isVideo = doc.isVideo,
+                                zoneName = doc.zoneName,
+                                durationSec = doc.durationSec,
+                                likes = doc.likes,
+                                views = doc.views,
+                                createdAtMillis = doc.createdAt?.toDate()?.time ?: System.currentTimeMillis(),
+                                syncState = SyncState.SYNCED,
+                                uploadError = null
+                            )
+                        }
+                        if (domainPosts.isNotEmpty()) {
+                            repository.upsertUserPosts(domainPosts)
+                        }
+                    }
+                }
+            } catch (e: Throwable) {
+                _uiState.update { it.copy(mediaErrorMessage = "Error sincronizando publicaciones: ${e.message ?: e::class.java.simpleName}") }
             }
         }
 
         if (pendingOnboarding != null) {
             viewModelScope.launch {
-                _uiState.update { it.copy(isProfileSaving = true) }
-                val nextRole = pendingOnboarding.accountType.toAppRole()
-                _uiState.update {
-                    it.copy(
-                        activeAccountType = pendingOnboarding.accountType,
-                        role = nextRole,
-                        selectedTab = MainTab.MAPA
-                    )
-                }
-                val result = profileRepository.ensureAccountAndProfile(pendingOnboarding)
-                _uiState.update {
-                    it.copy(
-                        isProfileSaving = false,
-                        toastMessage = result.exceptionOrNull()?.let { e -> "Perfil local activo · error nube: ${e.message}" }
-                            ?: "Perfil ${pendingOnboarding.accountType.shortLabel} listo"
-                    )
+                try {
+                    _uiState.update { it.copy(isProfileSaving = true) }
+                    val nextRole = pendingOnboarding.accountType.toAppRole()
+                    _uiState.update {
+                        it.copy(
+                            activeAccountType = pendingOnboarding.accountType,
+                            role = nextRole,
+                            selectedTab = MainTab.MAPA
+                        )
+                    }
+                    val result = profileRepository.ensureAccountAndProfile(pendingOnboarding)
+                    _uiState.update {
+                        it.copy(
+                            isProfileSaving = false,
+                            toastMessage = result.exceptionOrNull()?.let { e -> "Perfil local activo · error nube: ${e.message}" }
+                                ?: "Perfil ${pendingOnboarding.accountType.shortLabel} listo"
+                        )
+                    }
+                } catch (e: Throwable) {
+                    _uiState.update {
+                        it.copy(
+                            isProfileSaving = false,
+                            toastMessage = "Error inicializando perfil: ${e.message ?: e::class.java.simpleName}"
+                        )
+                    }
                 }
             }
         }
@@ -306,10 +468,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         currentObservedUid = null
         accountObserverJob?.cancel()
         profilesObserverJob?.cancel()
+        postsObserverJob?.cancel()
         _uiState.update {
             it.copy(
                 userAccount = null,
-                roleProfiles = emptyMap(),
                 googleEmail = "",
                 activeAccountType = AccountType.CLIENTE,
                 role = AppRole.CLIENTE,
@@ -321,10 +483,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun switchAccountType(targetType: AccountType) {
         val nextRole = targetType.toAppRole()
-        val selectedProId = when (nextRole) {
-            AppRole.ARQUITECTO -> _uiState.value.contractors.firstOrNull { it.isArchitect }?.id ?: "c_2"
-            AppRole.CONTRATISTA -> _uiState.value.contractors.firstOrNull { !it.isArchitect }?.id ?: "c_1"
-            else -> _uiState.value.selectedContractorId
+        val currentState = _uiState.value
+        val selectedPro = when (nextRole) {
+            AppRole.ARQUITECTO -> currentState.contractors.firstOrNull { it.isArchitect }
+            AppRole.CONTRATISTA -> currentState.contractors.firstOrNull { it.id == currentState.activeProId && !it.isArchitect }
+                ?: currentState.contractors.firstOrNull { !it.isArchitect }
+            else -> currentState.contractors.firstOrNull { it.id == currentState.selectedContractorId }
+        }
+        val selectedProId = selectedPro?.id ?: currentState.selectedContractorId
+        val roleProfile = currentState.roleProfiles[targetType]
+        val resolvedZone = if (roleProfile != null) {
+            resolveCanonicalZone(currentState.zones, roleProfile.zoneId, roleProfile.zoneName)
+        } else if (nextRole != AppRole.CLIENTE && selectedPro != null) {
+            resolveCanonicalZone(currentState.zones, selectedPro.zoneId, selectedPro.zoneName)
+        } else {
+            resolveCanonicalZone(currentState.zones, currentState.selectedZoneId, null)
         }
         val allowedTabs = tabsForRole(nextRole)
         _uiState.update {
@@ -332,28 +505,370 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 activeAccountType = targetType,
                 role = nextRole,
                 selectedContractorId = selectedProId,
+                activeProId = if (nextRole == AppRole.CONTRATISTA) selectedProId else it.activeProId,
+                selectedZoneId = resolvedZone?.id ?: it.selectedZoneId,
+                quoteDraft = if (resolvedZone != null) it.quoteDraft.copy(zoneName = resolvedZone.name) else it.quoteDraft,
                 selectedTab = if (it.selectedTab in allowedTabs) it.selectedTab else MainTab.MAPA,
                 toastMessage = "Cambiaste a perfil ${targetType.shortLabel}"
             )
         }
+        if (roleProfile != null && targetType.isContractorSide && resolvedZone != null) {
+            syncActiveProPinWithZone(nextRole, resolvedZone.id, resolvedZone.name)
+        }
         viewModelScope.launch {
-            profileRepository.switchActiveAccountType(targetType)
+            runCatching { profileRepository.switchActiveAccountType(targetType) }
         }
     }
 
     fun saveUserProfile(profile: RoleProfileDoc) {
         viewModelScope.launch {
-            _uiState.update { it.copy(isProfileSaving = true) }
-            val result = profileRepository.saveProfile(profile)
-            _uiState.update {
-                it.copy(
-                    isProfileSaving = false,
-                    selectedZoneId = profile.zoneId.ifBlank { it.selectedZoneId },
-                    toastMessage = if (result.isSuccess) {
-                        "Perfil ${profile.typeEnum.shortLabel} guardado en la nube"
-                    } else {
-                        result.exceptionOrNull()?.message ?: "No se pudo guardar el perfil"
+            try {
+                _uiState.update { it.copy(isProfileSaving = true, profilePhotoError = null) }
+                val type = profile.typeEnum
+                val resolvedZone = resolveCanonicalZone(_uiState.value.zones, profile.zoneId, profile.zoneName)
+                val normalizedProfile = if (resolvedZone != null) {
+                    profile.copy(zoneId = resolvedZone.id, zoneName = resolvedZone.name)
+                } else {
+                    profile
+                }
+                val localPath = _uiState.value.localProfilePhotoPaths[type].orEmpty()
+                // Always persist local backup immediately so edits survive offline/reload
+                saveLocalProfileBackup(normalizedProfile, localPath)
+                _uiState.update { current ->
+                    current.copy(
+                        roleProfiles = current.roleProfiles + (type to normalizedProfile),
+                        selectedZoneId = resolvedZone?.id ?: normalizedProfile.zoneId.ifBlank { current.selectedZoneId },
+                        quoteDraft = if (resolvedZone != null) {
+                            current.quoteDraft.copy(zoneName = resolvedZone.name)
+                        } else {
+                            current.quoteDraft
+                        }
+                    )
+                }
+                if (type.isContractorSide && resolvedZone != null) {
+                    syncActiveProPinWithZone(type.toAppRole(), resolvedZone.id, resolvedZone.name)
+                }
+
+                if (currentObservedUid == null) {
+                    _uiState.update {
+                        it.copy(
+                            isProfileSaving = false,
+                            toastMessage = "Perfil ${type.shortLabel} guardado en local. Inicia sesión con Google para sincronizar en Firebase."
+                        )
                     }
+                    return@launch
+                }
+
+                val result = profileRepository.saveProfile(normalizedProfile)
+                _uiState.update {
+                    it.copy(
+                        isProfileSaving = false,
+                        toastMessage = if (result.isSuccess) {
+                            "Perfil ${type.shortLabel} guardado en Firebase"
+                        } else {
+                            "Guardado local OK · Error Firestore: ${result.exceptionOrNull()?.message ?: "Sin conexión"}"
+                        }
+                    )
+                }
+            } catch (e: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isProfileSaving = false,
+                        toastMessage = "Error guardando perfil: ${e.message ?: e::class.java.simpleName}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun uploadProfilePhoto(profile: RoleProfileDoc, pickedUri: String) {
+        viewModelScope.launch {
+            try {
+                _uiState.update { it.copy(isProfileSaving = true, profilePhotoError = null) }
+                val type = profile.typeEnum
+                when (val upload = mediaRepository.uploadProfilePhoto(pickedUri)) {
+                    is MediaUploadResult.ValidationError -> {
+                        _uiState.update {
+                            it.copy(
+                                isProfileSaving = false,
+                                profilePhotoError = upload.errorMessage,
+                                toastMessage = upload.errorMessage
+                            )
+                        }
+                    }
+                    is MediaUploadResult.LocalFallbackWithError -> {
+                        saveLocalProfileBackup(profile, upload.localPath)
+                        _uiState.update { current ->
+                            current.copy(
+                                isProfileSaving = false,
+                                localProfilePhotoPaths = current.localProfilePhotoPaths + (type to upload.localPath),
+                                roleProfiles = current.roleProfiles + (type to profile),
+                                profilePhotoError = upload.errorMessage,
+                                toastMessage = "Foto guardada localmente (ver aviso de Firebase Storage)"
+                            )
+                        }
+                    }
+                    is MediaUploadResult.CloudSuccess -> {
+                        val updatedProfile = profile.copy(photoUrl = upload.downloadUrl)
+                        saveLocalProfileBackup(updatedProfile, upload.localPath)
+                        val saveRes = profileRepository.saveProfile(updatedProfile)
+                        _uiState.update { current ->
+                            current.copy(
+                                isProfileSaving = false,
+                                localProfilePhotoPaths = current.localProfilePhotoPaths + (type to upload.localPath),
+                                roleProfiles = current.roleProfiles + (type to updatedProfile),
+                                profilePhotoError = saveRes.exceptionOrNull()?.let {
+                                    "Foto subida a Storage, pero falló guardar URL en Firestore: ${it.message}"
+                                },
+                                toastMessage = if (saveRes.isSuccess) {
+                                    "Foto de perfil guardada permanentemente en Firebase"
+                                } else {
+                                    "Foto subida · Error guardando URL en Firestore"
+                                }
+                            )
+                        }
+                    }
+                }
+            } catch (e: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isProfileSaving = false,
+                        profilePhotoError = "Error subiendo foto: ${e.message ?: e::class.java.simpleName}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearMediaErrors() {
+        _uiState.update { it.copy(mediaErrorMessage = null, profilePhotoError = null) }
+    }
+
+    fun publishUserMediaPost(
+        type: MediaPostType,
+        title: String,
+        description: String,
+        pickedUri: String,
+        isVideo: Boolean,
+        onComplete: (Boolean) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            try {
+                _uiState.update {
+                    it.copy(
+                        isMediaUploading = true,
+                        mediaUploadProgress = 0.08f,
+                        mediaErrorMessage = null
+                    )
+                }
+                val postId = "post_${UUID.randomUUID().toString().take(8)}"
+                val activeType = _uiState.value.activeAccountType
+                val activeProfile = _uiState.value.roleProfiles[activeType]
+                val authorName = activeProfile?.businessName?.ifBlank { activeProfile.fullName }
+                    ?.ifBlank { _uiState.value.userAccount?.displayName.orEmpty() }
+                    ?.ifBlank { "Usuario Saltillo" }
+                    ?: _uiState.value.userAccount?.displayName?.ifBlank { "Usuario Saltillo" }
+                    ?: "Usuario Saltillo"
+                val zoneName = activeProfile?.zoneName?.ifBlank { "Saltillo" } ?: "Saltillo"
+
+                val uploadResult = mediaRepository.uploadPostMedia(
+                    sourceUriString = pickedUri,
+                    requestedType = type,
+                    postId = postId,
+                    onProgress = { progress ->
+                        _uiState.update { it.copy(mediaUploadProgress = progress) }
+                    }
+                )
+
+                when (uploadResult) {
+                    is MediaUploadResult.ValidationError -> {
+                        _uiState.update {
+                            it.copy(
+                                isMediaUploading = false,
+                                mediaUploadProgress = 0f,
+                                mediaErrorMessage = uploadResult.errorMessage
+                            )
+                        }
+                        onComplete(false)
+                    }
+                    is MediaUploadResult.LocalFallbackWithError -> {
+                        val localPost = UserMediaPost(
+                            id = postId,
+                            ownerId = currentObservedUid ?: "local",
+                            authorName = authorName,
+                            authorRole = activeType.toAppRole(),
+                            type = uploadResult.mediaType,
+                            title = title.ifBlank { "Publicación de obra" },
+                            description = description,
+                            mediaUrl = "", // Never save blob:/ephemeral URI as cloud URL
+                            localPath = uploadResult.localPath,
+                            mimeType = uploadResult.mimeType,
+                            isVideo = uploadResult.isVideo,
+                            zoneName = zoneName,
+                            durationSec = if (uploadResult.isVideo) 20 else 0,
+                            createdAtMillis = System.currentTimeMillis(),
+                            syncState = SyncState.LOCAL_ONLY,
+                            uploadError = uploadResult.errorMessage
+                        )
+                        repository.saveUserPost(localPost)
+                        _uiState.update {
+                            it.copy(
+                                isMediaUploading = false,
+                                mediaUploadProgress = 0f,
+                                mediaErrorMessage = uploadResult.errorMessage,
+                                toastMessage = "Publicación guardada en local (falló Firebase Storage)"
+                            )
+                        }
+                        onComplete(true)
+                    }
+                    is MediaUploadResult.CloudSuccess -> {
+                        val postDoc = UserPostDoc(
+                            id = postId,
+                            userId = currentObservedUid.orEmpty(),
+                            authorName = authorName,
+                            authorRole = activeType.name,
+                            type = uploadResult.mediaType.name,
+                            title = title.ifBlank { "Publicación de obra" },
+                            description = description,
+                            mediaUrl = uploadResult.downloadUrl,
+                            mimeType = uploadResult.mimeType,
+                            zoneName = zoneName,
+                            isVideo = uploadResult.isVideo,
+                            durationSec = if (uploadResult.isVideo) 20 else 0,
+                            likes = 0,
+                            views = 1
+                        )
+                        val firestoreRes = profileRepository.savePost(postDoc)
+                        val finalErr = firestoreRes.exceptionOrNull()?.let {
+                            "Archivo subido a Storage, pero falló guardar en Firestore: ${it.message}"
+                        }
+                        val persistedPost = UserMediaPost(
+                            id = postId,
+                            ownerId = currentObservedUid ?: "local",
+                            authorName = authorName,
+                            authorRole = activeType.toAppRole(),
+                            type = uploadResult.mediaType,
+                            title = title.ifBlank { "Publicación de obra" },
+                            description = description,
+                            mediaUrl = uploadResult.downloadUrl,
+                            localPath = uploadResult.localPath,
+                            mimeType = uploadResult.mimeType,
+                            isVideo = uploadResult.isVideo,
+                            zoneName = zoneName,
+                            durationSec = if (uploadResult.isVideo) 20 else 0,
+                            views = 1,
+                            createdAtMillis = System.currentTimeMillis(),
+                            syncState = if (firestoreRes.isSuccess) SyncState.SYNCED else SyncState.PENDING_SYNC,
+                            uploadError = finalErr
+                        )
+                        repository.saveUserPost(persistedPost)
+                        _uiState.update {
+                            it.copy(
+                                isMediaUploading = false,
+                                mediaUploadProgress = 0f,
+                                mediaErrorMessage = finalErr,
+                                toastMessage = if (firestoreRes.isSuccess) {
+                                    "${uploadResult.mediaType.label} publicada en Firebase Storage + Firestore"
+                                } else {
+                                    "Archivo subido · Error guardando en Firestore (respaldo local activo)"
+                                }
+                            )
+                        }
+                        onComplete(true)
+                    }
+                }
+            } catch (e: Throwable) {
+                val msg = "Error inesperado al publicar: ${e.message ?: e::class.java.simpleName}"
+                _uiState.update {
+                    it.copy(
+                        isMediaUploading = false,
+                        mediaUploadProgress = 0f,
+                        mediaErrorMessage = msg,
+                        toastMessage = msg
+                    )
+                }
+                onComplete(false)
+            }
+        }
+    }
+
+    fun deleteUserMediaPost(post: UserMediaPost) {
+        viewModelScope.launch {
+            try {
+                repository.deleteUserPost(post.id)
+                if (currentObservedUid != null && post.syncState == SyncState.SYNCED) {
+                    val res = profileRepository.deletePost(post.id)
+                    if (res.isFailure) {
+                        showMessage("Eliminada en local · Error Firestore: ${res.exceptionOrNull()?.message}")
+                        return@launch
+                    }
+                }
+                showMessage("Publicación eliminada")
+            } catch (e: Throwable) {
+                showMessage("No se pudo eliminar: ${e.message ?: e::class.java.simpleName}")
+            }
+        }
+    }
+
+    private suspend fun saveLocalProfileBackup(profile: RoleProfileDoc, localPhotoPath: String) {
+        runCatching {
+            val json = JSONObject().apply {
+                put("profileType", profile.profileType)
+                put("googleEmail", profile.googleEmail)
+                put("contactEmail", profile.contactEmail)
+                put("phone", profile.phone)
+                put("fullName", profile.fullName)
+                put("businessName", profile.businessName)
+                put("trade", profile.trade)
+                put("vehicle", profile.vehicle)
+                put("zoneId", profile.zoneId)
+                put("zoneName", profile.zoneName)
+                put("clabe", profile.clabe)
+                put("bio", profile.bio)
+                put("photoUrl", profile.photoUrl)
+                put("followersCount", profile.followersCount)
+                put("projectsCount", profile.projectsCount)
+                put("localPhotoPath", localPhotoPath)
+            }.toString()
+            repository.saveLocalProfileBackup(profile.profileType, json)
+        }
+    }
+
+    private suspend fun loadLocalProfileBackups() {
+        val loadedProfiles = mutableMapOf<AccountType, RoleProfileDoc>()
+        val loadedPaths = mutableMapOf<AccountType, String>()
+        AccountType.entries.forEach { type ->
+            val raw = repository.getLocalProfileBackup(type.name) ?: return@forEach
+            runCatching {
+                val o = JSONObject(raw)
+                val doc = RoleProfileDoc(
+                    profileType = type.name,
+                    googleEmail = o.optString("googleEmail"),
+                    contactEmail = o.optString("contactEmail"),
+                    phone = o.optString("phone"),
+                    fullName = o.optString("fullName"),
+                    businessName = o.optString("businessName"),
+                    trade = o.optString("trade", Trade.ALBANILERIA.name),
+                    vehicle = o.optString("vehicle", VehicleType.PICKUP_VAN.name),
+                    zoneId = o.optString("zoneId", "z_sanpatricio"),
+                    zoneName = o.optString("zoneName", "San Patricio"),
+                    clabe = o.optString("clabe"),
+                    bio = o.optString("bio"),
+                    photoUrl = o.optString("photoUrl"),
+                    followersCount = o.optInt("followersCount", 0),
+                    projectsCount = o.optInt("projectsCount", 0),
+                    profileCompleted = true
+                )
+                loadedProfiles[type] = doc
+                val path = o.optString("localPhotoPath")
+                if (path.isNotBlank()) loadedPaths[type] = path
+            }
+        }
+        if (loadedProfiles.isNotEmpty() || loadedPaths.isNotEmpty()) {
+            _uiState.update { current ->
+                current.copy(
+                    roleProfiles = loadedProfiles + current.roleProfiles,
+                    localProfilePhotoPaths = loadedPaths + current.localProfilePhotoPaths
                 )
             }
         }
@@ -382,7 +897,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setSelectedZone(zoneId: String) {
-        _uiState.update { it.copy(selectedZoneId = zoneId) }
+        val zone = resolveCanonicalZone(_uiState.value.zones, zoneId, null)
+        _uiState.update { current ->
+            current.copy(
+                selectedZoneId = zone?.id ?: zoneId,
+                destinationZoneId = zone?.id ?: zoneId,
+                quoteDraft = if (zone != null) current.quoteDraft.copy(zoneName = zone.name) else current.quoteDraft
+            )
+        }
     }
 
     fun setDestinationZone(zoneId: String) {
@@ -422,34 +944,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun markAlertRead(alertId: String) {
-        viewModelScope.launch { repository.markAlertRead(alertId) }
+        viewModelScope.launch {
+            runCatching { repository.markAlertRead(alertId) }
+                .onFailure { showMessage("No se pudo actualizar la notificación.") }
+        }
     }
 
     fun markAllAlertsRead() {
         viewModelScope.launch {
-            repository.markAllAlertsRead()
-            showMessage("Todas las alertas marcadas como leídas")
+            runCatching { repository.markAllAlertsRead() }
+                .onSuccess { showMessage("Todas las notificaciones marcadas como leídas") }
+                .onFailure { showMessage("No se pudieron marcar las notificaciones.") }
         }
     }
 
     fun clearAlertHistory() {
         viewModelScope.launch {
-            repository.clearAlerts()
-            _uiState.update { it.copy(activeBannerAlert = null) }
-            showMessage("Historial de alertas limpiado")
+            runCatching { repository.clearAlerts() }
+                .onSuccess {
+                    _uiState.update { it.copy(activeBannerAlert = null, alerts = emptyList()) }
+                    showMessage("Historial de notificaciones limpiado")
+                }
+                .onFailure { showMessage("No se pudo limpiar el historial.") }
         }
     }
 
     fun handleAlertAction(alert: PushAlert) {
         dismissBanner()
-        viewModelScope.launch { repository.markAlertRead(alert.id) }
-        if (alert.targetTabName == "AI_ARBITER") {
-            val proj = _uiState.value.projects.firstOrNull { it.id == alert.projectId }
-                ?: _uiState.value.projects.firstOrNull { it.status == ProjectStatus.IMPAGO || it.disputeOutcome != null }
-            openAiArbitration(proj?.id, proj?.contractorId)
-            _uiState.update { it.copy(showNotificationSheet = false) }
-        } else {
-            _uiState.update { it.copy(selectedTab = MainTab.OBRAS, showNotificationSheet = false) }
+        viewModelScope.launch { runCatching { repository.markAlertRead(alert.id) } }
+        when (alert.targetTabName) {
+            "AI_ARBITER" -> {
+                val proj = _uiState.value.projects.firstOrNull { it.id == alert.projectId }
+                    ?: _uiState.value.projects.firstOrNull { it.status == ProjectStatus.IMPAGO || it.disputeOutcome != null }
+                openAiArbitration(proj?.id, proj?.contractorId)
+                _uiState.update { it.copy(showNotificationSheet = false) }
+            }
+            "PERFILES" -> _uiState.update { it.copy(selectedTab = MainTab.PERFILES, showNotificationSheet = false) }
+            else -> _uiState.update { it.copy(selectedTab = MainTab.OBRAS, showNotificationSheet = false) }
         }
     }
 
@@ -563,6 +1094,56 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(toastMessage = msg) }
     }
 
+    private fun resolveCanonicalZone(
+        zones: List<SaltilloZone>,
+        zoneId: String?,
+        zoneName: String?
+    ): SaltilloZone? {
+        if (!zoneId.isNullOrBlank()) {
+            zones.firstOrNull { it.id == zoneId }?.let { return it }
+        }
+        if (!zoneName.isNullOrBlank()) {
+            zones.firstOrNull { it.name.equals(zoneName.trim(), ignoreCase = true) }?.let { return it }
+        }
+        return null
+    }
+
+    private fun syncActiveProPinWithZone(proRole: AppRole, zoneId: String?, zoneName: String?) {
+        val current = _uiState.value
+        val zone = resolveCanonicalZone(current.zones, zoneId, zoneName) ?: return
+        val pro = when (proRole) {
+            AppRole.ARQUITECTO -> current.contractors.firstOrNull { it.isArchitect }
+            AppRole.CONTRATISTA -> current.contractors.firstOrNull { it.id == current.activeProId && !it.isArchitect }
+                ?: current.contractors.firstOrNull { !it.isArchitect }
+            else -> null
+        } ?: return
+        if (pro.zoneId == zone.id &&
+            pro.zoneName == zone.name &&
+            kotlin.math.abs(pro.mapX - zone.mapX) <= 0.001f &&
+            kotlin.math.abs(pro.mapY - zone.mapY) <= 0.001f
+        ) {
+            return
+        }
+        val updated = pro.copy(
+            zoneId = zone.id,
+            zoneName = zone.name,
+            mapX = zone.mapX,
+            mapY = zone.mapY
+        )
+        _uiState.update { st ->
+            st.copy(contractors = st.contractors.map { if (it.id == updated.id) updated else it })
+        }
+        viewModelScope.launch {
+            runCatching {
+                repository.saveContractor(
+                    updated,
+                    "UPDATE_ZONE",
+                    "Zona base de ${updated.businessName} → ${zone.name}"
+                )
+            }
+        }
+    }
+
     fun computeRouteDistanceKm(fromZoneId: String, toZoneId: String): Double {
         val zones = _uiState.value.zones
         val a = zones.firstOrNull { it.id == fromZoneId } ?: return 4.2
@@ -571,6 +1152,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val raw = hypot((a.mapX - b.mapX).toDouble(), (a.mapY - b.mapY).toDouble()) * 20.0
         val foreignBonus = if (a.isForeign || b.isForeign) 5.5 else 0.0
         return (raw + foreignBonus).coerceIn(1.8, 22.0).let { Math.round(it * 10.0) / 10.0 }
+    }
+
+    fun updateProZone(contractorId: String, zoneId: String) {
+        val current = _uiState.value
+        val pro = current.contractors.firstOrNull { it.id == contractorId } ?: return
+        val zone = resolveCanonicalZone(current.zones, zoneId, null) ?: return
+        val eta = com.example.data.model.estimateEtaMinutes(
+            computeRouteDistanceKm(zone.id, current.selectedZoneId),
+            pro.vehicle
+        )
+        val updated = pro.copy(
+            zoneId = zone.id,
+            zoneName = zone.name,
+            mapX = zone.mapX,
+            mapY = zone.mapY,
+            etaMinutes = eta
+        )
+        val matchingAccountType = if (pro.isArchitect) AccountType.ARQUITECTO else AccountType.CONTRATISTA
+        val existingProfile = current.roleProfiles[matchingAccountType]
+        val updatedProfile = existingProfile?.copy(zoneId = zone.id, zoneName = zone.name)
+        _uiState.update { st ->
+            st.copy(
+                contractors = st.contractors.map { if (it.id == updated.id) updated else it },
+                roleProfiles = if (updatedProfile != null) st.roleProfiles + (matchingAccountType to updatedProfile) else st.roleProfiles
+            )
+        }
+        viewModelScope.launch {
+            repository.saveContractor(
+                updated,
+                "UPDATE_ZONE",
+                "Zona base de ${pro.businessName} → ${zone.name}"
+            )
+            if (updatedProfile != null) {
+                val localPath = _uiState.value.localProfilePhotoPaths[matchingAccountType].orEmpty()
+                runCatching { saveLocalProfileBackup(updatedProfile, localPath) }
+                if (currentObservedUid != null) {
+                    runCatching { profileRepository.saveProfile(updatedProfile) }
+                }
+            }
+            showMessage("Tu ubicación base ahora es ${zone.name} (CP ${zone.postalCode})")
+        }
     }
 
     // Pro actions
@@ -1038,22 +1660,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveQuoteAsProject(subtotalMxn: Double, honestSeal: Boolean) {
-        val draft = _uiState.value.quoteDraft
-        val pro = _uiState.value.activePro ?: _uiState.value.contractors.firstOrNull() ?: return
+        val state = _uiState.value
+        val draft = state.quoteDraft
+        val pro = state.activePro ?: state.contractors.firstOrNull() ?: return
+        val zone = resolveCanonicalZone(state.zones, state.selectedZoneId, draft.zoneName)
+            ?: resolveCanonicalZone(state.zones, null, draft.zoneName)
+        val zoneId = zone?.id ?: state.selectedZoneId
+        val zoneName = zone?.name ?: draft.zoneName
+        val distanceKm = computeRouteDistanceKm(pro.zoneId, zoneId)
         val newProject = ActiveProject(
             id = "pr_${UUID.randomUUID().toString().take(6)}",
             title = draft.projectTitle.ifBlank { "Cotización ${pro.trade.label}" },
             clientName = draft.clientName.ifBlank { "Cliente Saltillo" },
-            clientZoneId = "z_sanpatricio",
-            clientZoneName = draft.zoneName,
+            clientZoneId = zoneId,
+            clientZoneName = zoneName,
             clientPhone = "844 102 3344",
             clientReputation = 4.9,
             contractorId = pro.id,
             contractorName = pro.businessName,
             trade = pro.trade,
             vehicle = pro.vehicle,
-            distanceKm = 4.6,
-            isForeign = false,
+            distanceKm = distanceKm,
+            isForeign = zone?.isForeign == true,
             isUrgent2h = false,
             visitFeeMxn = draft.visitCreditMxn,
             visitPaymentMethod = VisitPaymentMethod.TRANSFERENCIA_PREVIA,
@@ -1283,6 +1911,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         disputeTickerJob?.cancel()
         accountObserverJob?.cancel()
         profilesObserverJob?.cancel()
+        postsObserverJob?.cancel()
         networkMonitor.unregister()
     }
 }

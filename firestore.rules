@@ -36,10 +36,24 @@ service cloud.firestore {
       return val is timestamp && val <= request.time;
     }
 
+    function isValidOptionalUrl(val) {
+      return val is string
+        && val.size() <= 1024
+        && (val.size() == 0 || val.matches('^https://.*'));
+    }
+
+    function isValidPermanentMediaUrl(val) {
+      return val is string
+        && val.size() >= 8
+        && val.size() <= 1024
+        && val.matches('^https://.*');
+    }
+
     function isValidUserAccount(data, userId) {
       let allowedKeys = [
         'userId', 'activeAccountType', 'googleEmail', 'displayName',
         'contactEmail', 'phone', 'zoneId', 'zoneName',
+        'photoUrl', 'followersCount',
         'clientProfileReady', 'contractorProfileReady',
         'createdAt', 'updatedAt'
       ];
@@ -57,6 +71,8 @@ service cloud.firestore {
         && (!('phone' in data) || isValidOptionalPhone(data.phone))
         && (!('zoneId' in data) || (data.zoneId is string && data.zoneId.size() <= 40))
         && (!('zoneName' in data) || (data.zoneName is string && data.zoneName.size() <= 80))
+        && (!('photoUrl' in data) || isValidOptionalUrl(data.photoUrl))
+        && (!('followersCount' in data) || (data.followersCount is int && data.followersCount >= 0 && data.followersCount <= 1000000))
         && data.clientProfileReady is bool
         && data.contractorProfileReady is bool
         && isValidTimestamp(data.createdAt)
@@ -68,6 +84,7 @@ service cloud.firestore {
         'userId', 'profileType', 'googleEmail', 'contactEmail', 'phone',
         'fullName', 'businessName', 'trade', 'vehicle',
         'zoneId', 'zoneName', 'clabe', 'bio',
+        'photoUrl', 'followersCount', 'projectsCount',
         'profileCompleted', 'createdAt', 'updatedAt'
       ];
       return data.keys().hasAll([
@@ -89,7 +106,38 @@ service cloud.firestore {
         && (!('zoneName' in data) || (data.zoneName is string && data.zoneName.size() <= 80))
         && (!('clabe' in data) || (data.clabe is string && data.clabe.size() <= 30))
         && (!('bio' in data) || (data.bio is string && data.bio.size() <= 400))
+        && (!('photoUrl' in data) || isValidOptionalUrl(data.photoUrl))
+        && (!('followersCount' in data) || (data.followersCount is int && data.followersCount >= 0 && data.followersCount <= 1000000))
+        && (!('projectsCount' in data) || (data.projectsCount is int && data.projectsCount >= 0 && data.projectsCount <= 100000))
         && data.profileCompleted is bool
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidUserPost(data, userId) {
+      let allowedKeys = [
+        'userId', 'authorName', 'authorRole', 'type', 'title', 'description',
+        'mediaUrl', 'mimeType', 'zoneName', 'isVideo', 'durationSec',
+        'likes', 'views', 'createdAt', 'updatedAt'
+      ];
+      return data.keys().hasAll([
+          'userId', 'authorName', 'authorRole', 'type', 'mediaUrl',
+          'isVideo', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly(allowedKeys)
+        && data.userId is string && data.userId == userId
+        && data.authorName is string && data.authorName.size() <= 120
+        && isValidAccountType(data.authorRole)
+        && data.type is string && data.type in ['POST', 'VIDEO', 'REEL']
+        && (!('title' in data) || (data.title is string && data.title.size() <= 140))
+        && (!('description' in data) || (data.description is string && data.description.size() <= 500))
+        && isValidPermanentMediaUrl(data.mediaUrl)
+        && (!('mimeType' in data) || (data.mimeType is string && data.mimeType.size() <= 80))
+        && (!('zoneName' in data) || (data.zoneName is string && data.zoneName.size() <= 80))
+        && data.isVideo is bool
+        && (!('durationSec' in data) || (data.durationSec is int && data.durationSec >= 0 && data.durationSec <= 600))
+        && (!('likes' in data) || (data.likes is int && data.likes >= 0 && data.likes <= 10000000))
+        && (!('views' in data) || (data.views is int && data.views >= 0 && data.views <= 100000000))
         && isValidTimestamp(data.createdAt)
         && isValidTimestamp(data.updatedAt);
     }
@@ -109,6 +157,7 @@ service cloud.firestore {
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'activeAccountType', 'googleEmail', 'displayName',
           'contactEmail', 'phone', 'zoneId', 'zoneName',
+          'photoUrl', 'followersCount',
           'clientProfileReady', 'contractorProfileReady', 'updatedAt'
         ]);
       allow delete: if isValidId(userId) && isOwner(userId);
@@ -129,9 +178,31 @@ service cloud.firestore {
             'googleEmail', 'contactEmail', 'phone',
             'fullName', 'businessName', 'trade', 'vehicle',
             'zoneId', 'zoneName', 'clabe', 'bio',
+            'photoUrl', 'followersCount', 'projectsCount',
             'profileCompleted', 'updatedAt'
           ]);
         allow delete: if isValidId(userId) && isOwner(userId);
+      }
+
+      // User persistent Photos, Videos, and Reels (permanent https:// downloadUrl only)
+      match /posts/{postId} {
+        allow get, list: if isValidId(userId) && isOwner(userId);
+        allow create: if isValidId(userId)
+          && isValidId(postId)
+          && isOwner(userId)
+          && isValidUserPost(request.resource.data, userId);
+        allow update: if isValidId(userId)
+          && isValidId(postId)
+          && isOwner(userId)
+          && isValidUserPost(request.resource.data, userId)
+          && request.resource.data.userId == resource.data.userId
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'authorName', 'authorRole', 'type', 'title', 'description',
+            'mediaUrl', 'mimeType', 'zoneName', 'isVideo', 'durationSec',
+            'likes', 'views', 'updatedAt'
+          ]);
+        allow delete: if isValidId(userId) && isValidId(postId) && isOwner(userId);
       }
     }
 

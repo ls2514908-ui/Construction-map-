@@ -47,6 +47,10 @@ class ConstructionRepository(
         list.map { it.toDomain() }
     }
 
+    val userPosts: Flow<List<UserMediaPost>> = dao.observeUserPosts().map { list ->
+        list.map { it.toDomain() }
+    }
+
     private val _isSyncing = MutableStateFlow(false)
     val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
 
@@ -64,8 +68,39 @@ class ConstructionRepository(
             dao.upsertMeta(AppMetaEntity(KEY_TERMS_ACCEPTED, "false"))
             dao.upsertMeta(AppMetaEntity(KEY_MAP_VERSION, "v2.4-saltillo"))
             dao.upsertMeta(AppMetaEntity(KEY_OS_NOTIF_ENABLED, "false"))
-        } else if (dao.countAlerts() == 0) {
-            dao.upsertAlerts(SeedData.initialAlerts.map { it.toEntity() })
+        } else {
+            if (dao.countAlerts() == 0) {
+                dao.upsertAlerts(SeedData.initialAlerts.map { it.toEntity() })
+            }
+            reconcileContractorZoneCoordinates()
+        }
+    }
+
+    private suspend fun reconcileContractorZoneCoordinates() {
+        val zoneList = dao.observeZones().first()
+        if (zoneList.isEmpty()) return
+        val zonesById = zoneList.associateBy { it.id }
+        val zonesByName = zoneList.associateBy { it.name.lowercase() }
+        val existingContractors = dao.observeContractors().first()
+        val fixed = existingContractors.mapNotNull { pro ->
+            val zone = zonesById[pro.zoneId] ?: zonesByName[pro.zoneName.lowercase()] ?: return@mapNotNull null
+            val needsFix = pro.zoneId != zone.id ||
+                pro.zoneName != zone.name ||
+                kotlin.math.abs(pro.mapX - zone.mapX) > 0.001f ||
+                kotlin.math.abs(pro.mapY - zone.mapY) > 0.001f
+            if (needsFix) {
+                pro.copy(
+                    zoneId = zone.id,
+                    zoneName = zone.name,
+                    mapX = zone.mapX,
+                    mapY = zone.mapY
+                )
+            } else {
+                null
+            }
+        }
+        if (fixed.isNotEmpty()) {
+            dao.upsertContractors(fixed)
         }
     }
 
@@ -220,6 +255,38 @@ class ConstructionRepository(
         dao.clearAlerts()
     }
 
+    suspend fun saveUserPost(post: UserMediaPost) {
+        dao.upsertUserPost(post.toEntity())
+        if (post.syncState != SyncState.SYNCED) {
+            dao.enqueueSync(
+                SyncQueueEntity(
+                    operationType = "UPLOAD_${post.type.name}",
+                    entityType = "MEDIA",
+                    entityId = post.id,
+                    summary = "${post.type.label}: ${post.title.ifBlank { "Sin título" }}",
+                    createdAtMillis = post.createdAtMillis,
+                    status = if (post.syncState == SyncState.LOCAL_ONLY) "ERROR" else "PENDIENTE"
+                )
+            )
+        }
+    }
+
+    suspend fun upsertUserPosts(posts: List<UserMediaPost>) {
+        dao.upsertUserPosts(posts.map { it.toEntity() })
+    }
+
+    suspend fun deleteUserPost(postId: String) {
+        dao.deleteUserPost(postId)
+    }
+
+    suspend fun saveLocalProfileBackup(accountTypeName: String, json: String) {
+        dao.upsertMeta(AppMetaEntity("${KEY_LOCAL_PROFILE_PREFIX}$accountTypeName", json))
+    }
+
+    suspend fun getLocalProfileBackup(accountTypeName: String): String? {
+        return dao.getMetaValue("${KEY_LOCAL_PROFILE_PREFIX}$accountTypeName")
+    }
+
     suspend fun syncPendingChanges(): Boolean {
         val simOffline = dao.getMetaValue(KEY_SIMULATED_OFFLINE)?.toBoolean() ?: false
         if (!networkMonitor.isOnline.value || simOffline) return false
@@ -243,6 +310,7 @@ class ConstructionRepository(
         const val KEY_TERMS_ACCEPTED = "terms_accepted"
         const val KEY_MAP_VERSION = "map_cache_version"
         const val KEY_OS_NOTIF_ENABLED = "os_notifications_enabled"
+        const val KEY_LOCAL_PROFILE_PREFIX = "local_profile_"
     }
 }
 
@@ -455,6 +523,10 @@ private fun encodePortfolio(list: List<PortfolioItem>): String = JSONArray().app
             put("before", p.beforeSummary)
             put("after", p.afterSummary)
             put("uri", p.customPhotoUri ?: "")
+            put("mediaUrl", p.mediaUrl ?: "")
+            put("isVideo", p.isVideo)
+            put("uploadError", p.uploadError ?: "")
+            put("syncState", p.syncState.name)
         })
     }
 }.toString()
@@ -464,10 +536,16 @@ private fun decodePortfolio(json: String): List<PortfolioItem> = runCatching {
     List(arr.length()) { i ->
         val o = arr.getJSONObject(i)
         val uri = o.optString("uri").takeIf { it.isNotBlank() }
+        val mediaUrl = o.optString("mediaUrl").takeIf { it.isNotBlank() }
+        val uploadErr = o.optString("uploadError").takeIf { it.isNotBlank() }
         PortfolioItem(
             o.getString("id"), o.getString("title"), o.getString("date"),
             o.getString("zone"), o.getBoolean("verified"), o.getString("img"),
-            o.getString("before"), o.getString("after"), uri
+            o.getString("before"), o.getString("after"), uri,
+            mediaUrl = mediaUrl,
+            isVideo = o.optBoolean("isVideo", false),
+            uploadError = uploadErr,
+            syncState = runCatching { SyncState.valueOf(o.optString("syncState", "SYNCED")) }.getOrDefault(SyncState.SYNCED)
         )
     }
 }.getOrDefault(emptyList())
@@ -484,6 +562,10 @@ private fun encodeReels(list: List<ReelItem>): String = JSONArray().apply {
             put("dur", r.durationSec)
             put("img", r.imageResKey)
             put("uri", r.customPhotoUri ?: "")
+            put("mediaUrl", r.mediaUrl ?: "")
+            put("isVideo", r.isVideo)
+            put("uploadError", r.uploadError ?: "")
+            put("syncState", r.syncState.name)
         })
     }
 }.toString()
@@ -493,10 +575,16 @@ private fun decodeReels(json: String): List<ReelItem> = runCatching {
     List(arr.length()) { i ->
         val o = arr.getJSONObject(i)
         val uri = o.optString("uri").takeIf { it.isNotBlank() }
+        val mediaUrl = o.optString("mediaUrl").takeIf { it.isNotBlank() }
+        val uploadErr = o.optString("uploadError").takeIf { it.isNotBlank() }
         ReelItem(
             o.getString("id"), o.getString("cid"), o.getString("title"),
             o.getString("zone"), o.getInt("views"), o.getInt("likes"),
-            o.getInt("dur"), o.getString("img"), uri
+            o.getInt("dur"), o.getString("img"), uri,
+            mediaUrl = mediaUrl,
+            isVideo = o.optBoolean("isVideo", false),
+            uploadError = uploadErr,
+            syncState = runCatching { SyncState.valueOf(o.optString("syncState", "SYNCED")) }.getOrDefault(SyncState.SYNCED)
         )
     }
 }.getOrDefault(emptyList())
@@ -575,4 +663,48 @@ private fun PushAlert.toEntity() = PushAlertEntity(
     createdAtMillis = createdAtMillis,
     isRead = isRead,
     syncStateName = syncState.name
+)
+
+private fun UserPostEntity.toDomain() = UserMediaPost(
+    id = id,
+    ownerId = ownerId,
+    authorName = authorName,
+    authorRole = runCatching { AppRole.valueOf(authorRoleName) }.getOrDefault(AppRole.CLIENTE),
+    type = runCatching { MediaPostType.valueOf(typeName) }.getOrDefault(MediaPostType.POST),
+    title = title,
+    description = description,
+    mediaUrl = mediaUrl,
+    localPath = localPath,
+    resKey = resKey,
+    mimeType = mimeType,
+    isVideo = isVideo,
+    zoneName = zoneName,
+    durationSec = durationSec,
+    likes = likes,
+    views = views,
+    createdAtMillis = createdAtMillis,
+    syncState = runCatching { SyncState.valueOf(syncStateName) }.getOrDefault(SyncState.LOCAL_ONLY),
+    uploadError = uploadError
+)
+
+private fun UserMediaPost.toEntity() = UserPostEntity(
+    id = id,
+    ownerId = ownerId,
+    authorName = authorName,
+    authorRoleName = authorRole.name,
+    typeName = type.name,
+    title = title,
+    description = description,
+    mediaUrl = mediaUrl,
+    localPath = localPath,
+    resKey = resKey,
+    mimeType = mimeType,
+    isVideo = isVideo,
+    zoneName = zoneName,
+    durationSec = durationSec,
+    likes = likes,
+    views = views,
+    createdAtMillis = createdAtMillis,
+    syncStateName = syncState.name,
+    uploadError = uploadError
 )

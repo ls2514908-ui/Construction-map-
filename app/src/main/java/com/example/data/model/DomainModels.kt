@@ -80,8 +80,39 @@ enum class AlertCategory(val label: String) {
     GPS_ARRIVAL("GPS"),
     PAYMENT_CONFIRMED("Pagos"),
     DISPUTE_48H("Disputas"),
-    SYSTEM_SYNC("Sync")
+    SYSTEM_SYNC("Sync"),
+    MESSAGE("Mensajes"),
+    COMMENT("Comentarios"),
+    FOLLOWER("Seguidores")
 }
+
+enum class MediaPostType(val label: String) {
+    POST("Publicación"),
+    VIDEO("Video"),
+    REEL("Reel")
+}
+
+data class UserMediaPost(
+    val id: String,
+    val ownerId: String = "local",
+    val authorName: String = "",
+    val authorRole: AppRole = AppRole.CLIENTE,
+    val type: MediaPostType = MediaPostType.POST,
+    val title: String = "",
+    val description: String = "",
+    val mediaUrl: String = "", // Permanent https:// Firebase Storage downloadURL ONLY (never blob:)
+    val localPath: String? = null, // App-internal cm_media file path fallback
+    val resKey: String = "masonry",
+    val mimeType: String = "image/jpeg",
+    val isVideo: Boolean = false,
+    val zoneName: String = "Saltillo",
+    val durationSec: Int = 0,
+    val likes: Int = 0,
+    val views: Int = 0,
+    val createdAtMillis: Long = System.currentTimeMillis(),
+    val syncState: SyncState = SyncState.LOCAL_ONLY,
+    val uploadError: String? = null
+)
 
 enum class AlertSeverity {
     INFO,
@@ -148,7 +179,11 @@ data class PortfolioItem(
     val imageResKey: String, // "masonry", "interior", "plumbing", "architect"
     val beforeSummary: String,
     val afterSummary: String,
-    val customPhotoUri: String? = null
+    val customPhotoUri: String? = null,
+    val mediaUrl: String? = null,
+    val isVideo: Boolean = false,
+    val uploadError: String? = null,
+    val syncState: SyncState = SyncState.SYNCED
 )
 
 data class ReelItem(
@@ -160,7 +195,11 @@ data class ReelItem(
     val likes: Int,
     val durationSec: Int,
     val imageResKey: String,
-    val customPhotoUri: String? = null
+    val customPhotoUri: String? = null,
+    val mediaUrl: String? = null,
+    val isVideo: Boolean = false,
+    val uploadError: String? = null,
+    val syncState: SyncState = SyncState.SYNCED
 )
 
 data class MonthlyMetric(
@@ -376,3 +415,13 @@ fun calculateVisitFee(
     val urgentCost = if (isUrgent2h) 180.0 else 0.0
     return vehicle.baseFee + distanceCost + foreignCost + urgentCost
 }
+
+fun estimateEtaMinutes(distanceKm: Double, vehicle: VehicleType): Int {
+    val minutesPerKm = when (vehicle) {
+        VehicleType.MOTO_COMPACTO -> 2.1
+        VehicleType.PICKUP_VAN -> 2.6
+        VehicleType.CAMION_REMOLQUE -> 3.3
+    }
+    return kotlin.math.round(6.0 + distanceKm * minutesPerKm).toInt().coerceIn(8, 65)
+}
+

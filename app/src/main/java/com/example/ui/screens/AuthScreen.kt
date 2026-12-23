@@ -47,7 +47,9 @@ import kotlinx.coroutines.launch
 fun AuthScreen(
     zones: List<SaltilloZone>,
     onAuthenticated: (PendingProfileOnboarding) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onExploreMapPreview: (() -> Unit)? = null,
+    applySafeInsets: Boolean = true
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -137,7 +139,7 @@ fun AuthScreen(
 
     Scaffold(
         containerColor = GraphiteDeep,
-        contentWindowInsets = WindowInsets.safeDrawing
+        contentWindowInsets = if (applySafeInsets) WindowInsets.safeDrawing else WindowInsets(0, 0, 0, 0)
     ) { innerPadding ->
         Column(
             modifier = modifier
@@ -166,7 +168,7 @@ fun AuthScreen(
                         modifier = Modifier.size(28.dp)
                     )
                 }
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "CONSTRUCTION MAP",
                         style = MaterialTheme.typography.titleLarge.copy(
@@ -180,6 +182,16 @@ fun AuthScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = Color(0xFFB5BDC7)
                     )
+                }
+                if (onExploreMapPreview != null) {
+                    TextButton(
+                        onClick = onExploreMapPreview,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("auth_back_to_map_button")
+                    ) {
+                        Text("Ver mapa", color = AmberHighlight)
+                    }
                 }
             }
 

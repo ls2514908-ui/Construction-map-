@@ -62,6 +62,9 @@ fun InAppPushBanner(
                     Triple(WarningAmberContainer, WarningAmber, Icons.Rounded.Gavel)
                 }
                 AlertCategory.SYSTEM_SYNC -> Triple(SoftStoneSurface, GraphiteDeep, Icons.Rounded.Sync)
+                AlertCategory.MESSAGE -> Triple(AgendaBlueContainer, AgendaBlue, Icons.Rounded.ChatBubbleOutline)
+                AlertCategory.COMMENT -> Triple(CopperContainer, CopperDark, Icons.Rounded.ModeComment)
+                AlertCategory.FOLLOWER -> Triple(EmeraldContainer, EmeraldVerified, Icons.Rounded.PersonAdd)
             }
             val borderColor = if (alert.severity == AlertSeverity.CRITICAL) AlertCrimson else accentColor.copy(alpha = 0.7f)
 
@@ -159,11 +162,12 @@ fun NotificationSimulatorSheet(
     onSimulatePayment: (String) -> Unit,
     onSimulateDisputeStep: (projectId: String, deltaHours: Int?, setCritical: Boolean) -> Unit,
     onAlertClick: (PushAlert) -> Unit,
+    onMarkAlertRead: (String) -> Unit = {},
     onMarkAllRead: () -> Unit,
     onClearHistory: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    var activeSubTab by remember { mutableIntStateOf(0) } // 0 = Simular, 1 = Historial
+    var activeSubTab by remember { mutableIntStateOf(0) } // 0 = Notificaciones (lista real), 1 = Simular Push
     var selectedProjectId by remember(projects) {
         mutableStateOf(projects.firstOrNull()?.id ?: "")
     }
@@ -190,7 +194,7 @@ fun NotificationSimulatorSheet(
                 .padding(bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Header
+            // Header with explicit Close button for mobile & desktop
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -198,12 +202,12 @@ fun NotificationSimulatorSheet(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Centro de Alertas Push",
+                        text = "Notificaciones",
                         style = MaterialTheme.typography.headlineSmall,
                         color = GraphiteDeep
                     )
                     Text(
-                        text = "Simulación en tiempo real · Guardado local en Room",
+                        text = "Mensajes, comentarios, obras y alertas · Guardado local",
                         style = MaterialTheme.typography.bodySmall,
                         color = GraphiteMuted
                     )
@@ -213,9 +217,15 @@ fun NotificationSimulatorSheet(
                     containerColor = if (unreadCount > 0) AlertCrimsonContainer else EmeraldContainer,
                     contentColor = if (unreadCount > 0) AlertCrimson else EmeraldVerified
                 )
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.testTag("notifications_close_button")
+                ) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Cerrar notificaciones", tint = GraphiteDeep)
+                }
             }
 
-            // Segmented Tabs: Simular | Historial
+            // Segmented Tabs: Notificaciones | Simular Push
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -223,7 +233,7 @@ fun NotificationSimulatorSheet(
                     .background(SoftStoneSurface)
                     .padding(4.dp)
             ) {
-                listOf(0 to "Simular Push", 1 to "Historial (${alerts.size})").forEach { (idx, label) ->
+                listOf(0 to "Bandeja (${alerts.size})", 1 to "Simular Push").forEach { (idx, label) ->
                     val active = activeSubTab == idx
                     Surface(
                         onClick = { activeSubTab = idx },
@@ -231,8 +241,8 @@ fun NotificationSimulatorSheet(
                         shape = RoundedCornerShape(9.dp),
                         modifier = Modifier
                             .weight(1f)
-                            .heightIn(min = 44.dp)
-                            .testTag(if (idx == 0) "notif_tab_simulate" else "notif_tab_history")
+                            .heightIn(min = 48.dp)
+                            .testTag(if (idx == 0) "notif_tab_history" else "notif_tab_simulate")
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Text(
@@ -245,7 +255,7 @@ fun NotificationSimulatorSheet(
                 }
             }
 
-            if (activeSubTab == 0) {
+            if (activeSubTab == 1) {
                 LazyColumn(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     contentPadding = PaddingValues(bottom = 12.dp)
@@ -472,11 +482,19 @@ fun NotificationSimulatorSheet(
                         onClick = { onSelectFilter(null) },
                         label = { Text("Todas") }
                     )
-                    listOf(AlertCategory.GPS_ARRIVAL, AlertCategory.PAYMENT_CONFIRMED, AlertCategory.DISPUTE_48H).forEach { cat ->
+                    listOf(
+                        AlertCategory.GPS_ARRIVAL,
+                        AlertCategory.PAYMENT_CONFIRMED,
+                        AlertCategory.DISPUTE_48H,
+                        AlertCategory.MESSAGE,
+                        AlertCategory.COMMENT,
+                        AlertCategory.FOLLOWER
+                    ).forEach { cat ->
                         FilterChip(
                             selected = selectedFilter == cat,
                             onClick = { onSelectFilter(if (selectedFilter == cat) null else cat) },
-                            label = { Text(cat.label) }
+                            label = { Text(cat.label) },
+                            modifier = Modifier.heightIn(min = 48.dp)
                         )
                     }
                 }
@@ -484,7 +502,11 @@ fun NotificationSimulatorSheet(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    TextButton(onClick = onMarkAllRead, enabled = unreadCount > 0) {
+                    TextButton(
+                        onClick = onMarkAllRead,
+                        enabled = unreadCount > 0,
+                        modifier = Modifier.testTag("notif_mark_all_read_button")
+                    ) {
                         Icon(Icons.Rounded.DoneAll, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(4.dp))
                         Text("Marcar leídas")
@@ -492,7 +514,8 @@ fun NotificationSimulatorSheet(
                     TextButton(
                         onClick = onClearHistory,
                         enabled = alerts.isNotEmpty(),
-                        colors = ButtonDefaults.textButtonColors(contentColor = AlertCrimson)
+                        colors = ButtonDefaults.textButtonColors(contentColor = AlertCrimson),
+                        modifier = Modifier.testTag("notif_clear_button")
                     ) {
                         Icon(Icons.Rounded.DeleteSweep, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(4.dp))
@@ -503,13 +526,14 @@ fun NotificationSimulatorSheet(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 28.dp),
+                            .padding(vertical = 28.dp)
+                            .testTag("notifications_empty_state"),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        Icon(Icons.Rounded.NotificationsNone, contentDescription = null, tint = GraphiteMuted, modifier = Modifier.size(40.dp))
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text("Sin alertas en esta categoría", style = MaterialTheme.typography.titleSmall, color = GraphiteDeep)
-                        Text("Usa la pestaña Simular Push para disparar eventos en vivo.", style = MaterialTheme.typography.bodySmall, color = GraphiteMuted)
+                        Icon(Icons.Rounded.NotificationsNone, contentDescription = null, tint = GraphiteMuted, modifier = Modifier.size(44.dp))
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text("No hay notificaciones por ahora", style = MaterialTheme.typography.titleSmall, color = GraphiteDeep)
+                        Text("Aquí aparecerán mensajes, comentarios, actualizaciones de obra y nuevos seguidores.", style = MaterialTheme.typography.bodySmall, color = GraphiteMuted)
                     }
                 } else {
                     LazyColumn(
@@ -527,9 +551,12 @@ fun NotificationSimulatorSheet(
                                     Triple(WarningAmberContainer, WarningAmber, Icons.Rounded.Gavel)
                                 }
                                 AlertCategory.SYSTEM_SYNC -> Triple(SoftStoneSurface, GraphiteDeep, Icons.Rounded.Sync)
+                                AlertCategory.MESSAGE -> Triple(AgendaBlueContainer, AgendaBlue, Icons.Rounded.ChatBubbleOutline)
+                                AlertCategory.COMMENT -> Triple(CopperContainer, CopperDark, Icons.Rounded.ModeComment)
+                                AlertCategory.FOLLOWER -> Triple(EmeraldContainer, EmeraldVerified, Icons.Rounded.PersonAdd)
                             }
                             Surface(
-                                onClick = { onAlertClick(alert) },
+                                onClick = { runCatching { onAlertClick(alert) } },
                                 color = if (alert.isRead) PureSurface else bg.copy(alpha = 0.45f),
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier
@@ -593,6 +620,12 @@ fun NotificationSimulatorSheet(
                                                         .clip(CircleShape)
                                                         .background(CopperPrimary)
                                                 )
+                                                TextButton(
+                                                    onClick = { onMarkAlertRead(alert.id) },
+                                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                                                ) {
+                                                    Text("Marcar leída", style = MaterialTheme.typography.labelSmall)
+                                                }
                                             }
                                         }
                                     }

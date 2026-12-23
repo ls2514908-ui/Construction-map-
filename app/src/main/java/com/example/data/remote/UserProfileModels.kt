@@ -44,6 +44,8 @@ data class UserAccountDoc(
     val phone: String = "",
     val zoneId: String = "z_sanpatricio",
     val zoneName: String = "San Patricio",
+    val photoUrl: String = "",
+    val followersCount: Int = 0,
     val clientProfileReady: Boolean = false,
     val contractorProfileReady: Boolean = false,
     @ServerTimestamp val createdAt: Timestamp? = null,
@@ -70,6 +72,9 @@ data class RoleProfileDoc(
     val zoneName: String = "San Patricio",
     val clabe: String = "",
     val bio: String = "",
+    val photoUrl: String = "",
+    val followersCount: Int = 0,
+    val projectsCount: Int = 0,
     val profileCompleted: Boolean = false,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
@@ -83,6 +88,27 @@ data class RoleProfileDoc(
     val vehicleEnum: VehicleType
         get() = VehicleType.entries.firstOrNull { it.name == vehicle } ?: VehicleType.PICKUP_VAN
 }
+
+@Keep
+@IgnoreExtraProperties
+data class UserPostDoc(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val authorName: String = "",
+    val authorRole: String = AccountType.CLIENTE.name,
+    val type: String = "POST", // POST | VIDEO | REEL
+    val title: String = "",
+    val description: String = "",
+    val mediaUrl: String = "", // Permanent Firebase Storage https:// downloadUrl only
+    val mimeType: String = "image/jpeg",
+    val zoneName: String = "Saltillo",
+    val isVideo: Boolean = false,
+    val durationSec: Int = 0,
+    val likes: Int = 0,
+    val views: Int = 0,
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
 
 data class PendingProfileOnboarding(
     val accountType: AccountType = AccountType.CLIENTE,

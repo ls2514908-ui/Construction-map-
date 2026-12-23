@@ -117,4 +117,17 @@ interface ConstructionMapDao {
 
     @Query("DELETE FROM push_alerts")
     suspend fun clearAlerts()
+
+    // User Media Posts (Photos, Videos, Reels)
+    @Query("SELECT * FROM user_posts ORDER BY createdAtMillis DESC")
+    fun observeUserPosts(): Flow<List<UserPostEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertUserPost(post: UserPostEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertUserPosts(posts: List<UserPostEntity>)
+
+    @Query("DELETE FROM user_posts WHERE id = :id")
+    suspend fun deleteUserPost(id: String)
 }

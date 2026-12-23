@@ -19,6 +19,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.model.ActiveProject
@@ -46,12 +48,16 @@ class MainActivity : FragmentActivity() {
         super.onCreate(savedInstanceState)
 
         // Configure Firebase App Check before UI, ViewModels, or Firebase operations.
-        configureAppCheck(this, intent)
+        val appCheckError = try {
+            configureAppCheck(this, intent)
+        } catch (e: Throwable) {
+            "App Check: ${e.message ?: e::class.java.simpleName}"
+        }
 
         enableEdgeToEdge()
         setContent {
             ConstructionMapTheme {
-                ConstructionMapRoot()
+                ConstructionMapRoot(initialFirebaseError = appCheckError)
             }
         }
     }
@@ -59,18 +65,25 @@ class MainActivity : FragmentActivity() {
 
 @Composable
 private fun ConstructionMapRoot(
+    initialFirebaseError: String? = null,
     vm: MainViewModel = viewModel()
 ) {
     val context = LocalContext.current
+    var firebaseError by remember { mutableStateOf(initialFirebaseError) }
+
     val auth = remember(context) {
-        runCatching {
+        try {
             if (FirebaseApp.getApps(context).isEmpty()) {
                 FirebaseApp.initializeApp(context)
             }
             FirebaseAuth.getInstance()
-        }.getOrNull()
+        } catch (e: Throwable) {
+            val msg = "Firebase Auth: ${e.message ?: e::class.java.simpleName}"
+            firebaseError = listOfNotNull(firebaseError, msg).distinct().joinToString("\n")
+            null
+        }
     }
-    var currentUser by remember(auth) { mutableStateOf<FirebaseUser?>(auth?.currentUser) }
+    var currentUser by remember(auth) { mutableStateOf<FirebaseUser?>(runCatching { auth?.currentUser }.getOrNull()) }
     var pendingOnboarding by remember { mutableStateOf<PendingProfileOnboarding?>(null) }
     val state by vm.uiState.collectAsStateWithLifecycle()
 
@@ -79,55 +92,83 @@ private fun ConstructionMapRoot(
             onDispose { }
         } else {
             val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
-                currentUser = firebaseAuth.currentUser
+                try {
+                    currentUser = firebaseAuth.currentUser
+                } catch (e: Throwable) {
+                    firebaseError = "Sesión Firebase: ${e.message ?: e::class.java.simpleName}"
+                }
             }
-            auth.addAuthStateListener(listener)
-            onDispose { auth.removeAuthStateListener(listener) }
+            try {
+                auth.addAuthStateListener(listener)
+            } catch (e: Throwable) {
+                firebaseError = "Listener Auth: ${e.message ?: e::class.java.simpleName}"
+            }
+            onDispose {
+                runCatching { auth.removeAuthStateListener(listener) }
+            }
         }
     }
 
     val user = currentUser
-    if (user == null) {
-        AuthScreen(
-            zones = state.zones,
-            onAuthenticated = { onboarding ->
-                pendingOnboarding = onboarding
-                auth?.currentUser?.let { signedIn ->
-                    vm.attachAuthenticatedUser(
-                        uid = signedIn.uid,
-                        email = signedIn.email.orEmpty(),
-                        pendingOnboarding = onboarding
-                    )
-                    currentUser = signedIn
-                }
-            }
-        )
-    } else {
-        LaunchedEffect(user.uid) {
+    LaunchedEffect(user?.uid) {
+        if (user != null) {
             val onboarding = pendingOnboarding
             pendingOnboarding = null
-            vm.attachAuthenticatedUser(
-                uid = user.uid,
-                email = user.email.orEmpty(),
-                pendingOnboarding = onboarding
-            )
-        }
-        key(user.uid) {
-            ConstructionMapApp(
-                vm = vm,
-                userEmail = user.email.orEmpty(),
-                onSignedOut = {
-                    vm.detachAuthenticatedUser()
-                }
-            )
+            try {
+                vm.attachAuthenticatedUser(
+                    uid = user.uid,
+                    email = user.email.orEmpty(),
+                    pendingOnboarding = onboarding
+                )
+            } catch (e: Throwable) {
+                vm.reportStartupError("Perfil Firestore: ${e.message ?: e::class.java.simpleName}")
+            }
         }
     }
+
+    // Launch directly into the interactive local Saltillo map preview so users can pan, zoom,
+    // filter trades, and inspect profiles immediately. Firestore reads/writes stay gated behind
+    // real Google Sign-In (opened from Mi Perfil or the top-bar badge).
+    ConstructionMapApp(
+        vm = vm,
+        isSignedIn = user != null,
+        userEmail = user?.email.orEmpty(),
+        zones = state.zones,
+        visibleError = listOfNotNull(firebaseError, state.startupError).distinct().joinToString("\n").ifBlank { null },
+        onDismissVisibleError = {
+            firebaseError = null
+            vm.clearStartupError()
+        },
+        onAuthenticated = { onboarding ->
+            pendingOnboarding = onboarding
+            val signedIn = runCatching { auth?.currentUser }.getOrNull()
+            if (signedIn != null) {
+                vm.attachAuthenticatedUser(
+                    uid = signedIn.uid,
+                    email = signedIn.email.orEmpty(),
+                    pendingOnboarding = onboarding
+                )
+                currentUser = signedIn
+            } else {
+                firebaseError = "No se detectó sesión activa de Google tras autenticar."
+            }
+        },
+        onSignedOut = {
+            vm.detachAuthenticatedUser()
+            currentUser = null
+        }
+    )
 }
 
 @Composable
 fun ConstructionMapApp(
     vm: MainViewModel,
+    isSignedIn: Boolean,
     userEmail: String,
+    zones: List<com.example.data.model.SaltilloZone>,
+    visibleError: String?,
+    onDismissVisibleError: () -> Unit,
+    onAuthenticated: (PendingProfileOnboarding) -> Unit,
     onSignedOut: () -> Unit
 ) {
     val context = LocalContext.current
@@ -176,6 +217,7 @@ fun ConstructionMapApp(
                 displayName = state.userAccount?.displayName.orEmpty(),
                 offlineStatus = state.offlineStatus,
                 unreadAlertCount = state.unreadAlertCount,
+                isSignedIn = isSignedIn,
                 onProfileBadgeClick = { vm.selectTab(MainTab.MI_PERFIL) },
                 onSyncClick = { vm.setShowSyncSheet(true) },
                 onContactsClick = { vm.setShowContactsSheet(true) },
@@ -219,11 +261,54 @@ fun ConstructionMapApp(
             }
         }
     ) { innerPadding ->
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
+            if (!visibleError.isNullOrBlank()) {
+                Surface(
+                    color = AlertCrimsonContainer,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("startup_error_banner")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Warning,
+                            contentDescription = "Error de inicio",
+                            tint = AlertCrimson,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = visibleError,
+                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = AlertCrimson,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = onDismissVisibleError,
+                            modifier = Modifier.testTag("dismiss_startup_error_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Cerrar aviso",
+                                tint = AlertCrimson,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            ) {
             when (state.selectedTab) {
                 MainTab.MAPA -> MapHomeScreen(
                     state = state,
@@ -235,6 +320,7 @@ fun ConstructionMapApp(
                     onScheduleVisitClick = { pro, urgent -> visitDialogTarget = pro to urgent },
                     onUpdateProAvailability = vm::updateProAvailability,
                     onUpdateProVehicle = vm::updateProVehicle,
+                    onUpdateProZone = vm::updateProZone,
                     computeDistanceKm = vm::computeRouteDistanceKm
                 )
                 MainTab.OBRAS -> ProjectsVisitsScreen(
@@ -274,6 +360,7 @@ fun ConstructionMapApp(
                             onScheduleVisitClick = { pro, urgent -> visitDialogTarget = pro to urgent },
                             onUpdateProAvailability = vm::updateProAvailability,
                             onUpdateProVehicle = vm::updateProVehicle,
+                            onUpdateProZone = vm::updateProZone,
                             computeDistanceKm = vm::computeRouteDistanceKm
                         )
                     }
@@ -283,26 +370,49 @@ fun ConstructionMapApp(
                     onSelectContractor = vm::selectMapContractor,
                     onWhatsappClick = vm::incrementWhatsappClick,
                     onScheduleVisit = { pro -> visitDialogTarget = pro to false },
-                    onUploadMedia = vm::addPortfolioOrReel
+                    onPublishMediaPost = vm::publishUserMediaPost,
+                    onDeleteMediaPost = vm::deleteUserMediaPost,
+                    onClearMediaErrors = vm::clearMediaErrors
                 )
-                MainTab.MI_PERFIL -> UserProfileScreen(
-                    account = state.userAccount,
-                    profiles = state.roleProfiles,
-                    activeType = state.activeAccountType,
-                    googleEmail = state.googleEmail.ifBlank { userEmail },
-                    zones = state.zones,
-                    isSaving = state.isProfileSaving,
-                    clientJobsCount = state.projects.size,
-                    clientCashBlocked = state.activeClientContact?.cashBlocked == true,
-                    onSaveProfile = vm::saveUserProfile,
-                    onSwitchProfileType = vm::switchAccountType,
-                    onSignOut = {
-                        scope.launch {
-                            signOutGoogle(context)
-                            onSignedOut()
-                        }
+                MainTab.MI_PERFIL -> {
+                    if (!isSignedIn) {
+                        AuthScreen(
+                            zones = zones,
+                            onAuthenticated = onAuthenticated,
+                            onExploreMapPreview = { vm.selectTab(MainTab.MAPA) },
+                            applySafeInsets = false
+                        )
+                    } else {
+                        UserProfileScreen(
+                            account = state.userAccount,
+                            profiles = state.roleProfiles,
+                            localProfilePhotoPaths = state.localProfilePhotoPaths,
+                            activeType = state.activeAccountType,
+                            googleEmail = state.googleEmail.ifBlank { userEmail },
+                            zones = state.zones,
+                            isSaving = state.isProfileSaving,
+                            clientJobsCount = state.projects.size,
+                            clientCashBlocked = state.activeClientContact?.cashBlocked == true,
+                            userPosts = state.userPosts,
+                            isMediaUploading = state.isMediaUploading,
+                            mediaUploadProgress = state.mediaUploadProgress,
+                            mediaErrorMessage = state.mediaErrorMessage,
+                            profilePhotoError = state.profilePhotoError,
+                            onClearMediaErrors = vm::clearMediaErrors,
+                            onSaveProfile = vm::saveUserProfile,
+                            onUploadProfilePhoto = vm::uploadProfilePhoto,
+                            onPublishMediaPost = vm::publishUserMediaPost,
+                            onDeleteMediaPost = vm::deleteUserMediaPost,
+                            onSwitchProfileType = vm::switchAccountType,
+                            onSignOut = {
+                                scope.launch {
+                                    signOutGoogle(context)
+                                    onSignedOut()
+                                }
+                            }
+                        )
                     }
-                )
+                }
             }
 
             // Floating heads-up push notification banner
@@ -312,6 +422,7 @@ fun ConstructionMapApp(
                 onDismiss = vm::dismissBanner,
                 modifier = Modifier.align(Alignment.TopCenter)
             )
+            }
         }
     }
 
@@ -358,6 +469,7 @@ fun ConstructionMapApp(
             onSimulatePayment = vm::simulatePaymentConfirmation,
             onSimulateDisputeStep = { pid, delta, crit -> vm.simulateDisputeStep(pid, delta, crit) },
             onAlertClick = vm::handleAlertAction,
+            onMarkAlertRead = vm::markAlertRead,
             onMarkAllRead = vm::markAllAlertsRead,
             onClearHistory = vm::clearAlertHistory,
             onDismiss = { vm.setShowNotificationSheet(false) }
