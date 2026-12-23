@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">Construction Map</string>
+    <string name="pilot_location_badge">Piloto Saltillo, Coahuila · MXN</string>
+    <string name="offline_mode_banner">Sin señal — Cambios guardados localmente (Room)</string>
+    <string name="online_mode_synced">En línea — Todo sincronizado</string>
+    <string name="terms_title">Términos del Piloto — Saltillo, MX</string>
+</resources>

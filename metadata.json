@@ -1,0 +1,6 @@
+{
+  "name": "Construction Map",
+  "description": "Plataforma piloto offline-first de construcción en Saltillo, Coahuila con mapa en tiempo real, cotizador blindado, anexos y obras verificadas.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

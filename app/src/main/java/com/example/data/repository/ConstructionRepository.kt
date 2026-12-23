@@ -1,0 +1,578 @@
+package com.example.data.repository
+
+import com.example.data.local.*
+import com.example.data.model.*
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.*
+import org.json.JSONArray
+import org.json.JSONObject
+
+class ConstructionRepository(
+    private val dao: ConstructionMapDao,
+    val networkMonitor: NetworkMonitor
+) {
+    val zones: Flow<List<SaltilloZone>> = dao.observeZones().map { list ->
+        list.map { it.toDomain() }
+    }
+
+    val tabulador: Flow<List<TabuladorItem>> = dao.observeTabulador().map { list ->
+        list.map { it.toDomain() }
+    }
+
+    val contractors: Flow<List<ContractorProfile>> = dao.observeContractors().map { list ->
+        list.map { it.toDomain() }
+    }
+
+    val projects: Flow<List<ActiveProject>> = dao.observeProjects().map { list ->
+        list.map { it.toDomain() }
+    }
+
+    val clientContacts: Flow<List<ClientContact>> = dao.observeClientContacts().map { list ->
+        list.map { it.toDomain() }
+    }
+
+    val pendingSyncQueue: Flow<List<SyncQueueItem>> = dao.observePendingSyncQueue().map { list ->
+        list.map { it.toDomain() }
+    }
+
+    val allSyncQueue: Flow<List<SyncQueueItem>> = dao.observeAllSyncQueue().map { list ->
+        list.map { it.toDomain() }
+    }
+
+    val metaMap: Flow<Map<String, String>> = dao.observeMeta().map { list ->
+        list.associate { it.key to it.value }
+    }
+
+    val alerts: Flow<List<PushAlert>> = dao.observeAlerts().map { list ->
+        list.map { it.toDomain() }
+    }
+
+    private val _isSyncing = MutableStateFlow(false)
+    val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
+
+    suspend fun ensureSeeded() {
+        val count = dao.countZones()
+        if (count == 0) {
+            dao.upsertZones(SeedData.saltilloZones.map { it.toEntity() })
+            dao.upsertTabuladorItems(SeedData.tabuladorItems.map { it.toEntity() })
+            dao.upsertContractors(SeedData.contractors.map { it.toEntity() })
+            dao.upsertProjects(SeedData.initialProjects.map { it.toEntity() })
+            dao.upsertClientContacts(SeedData.clientContacts.map { it.toEntity() })
+            dao.upsertAlerts(SeedData.initialAlerts.map { it.toEntity() })
+            dao.upsertMeta(AppMetaEntity(KEY_LAST_SYNC, System.currentTimeMillis().toString()))
+            dao.upsertMeta(AppMetaEntity(KEY_SIMULATED_OFFLINE, "false"))
+            dao.upsertMeta(AppMetaEntity(KEY_TERMS_ACCEPTED, "false"))
+            dao.upsertMeta(AppMetaEntity(KEY_MAP_VERSION, "v2.4-saltillo"))
+            dao.upsertMeta(AppMetaEntity(KEY_OS_NOTIF_ENABLED, "false"))
+        } else if (dao.countAlerts() == 0) {
+            dao.upsertAlerts(SeedData.initialAlerts.map { it.toEntity() })
+        }
+    }
+
+    suspend fun setSimulatedOffline(offline: Boolean) {
+        dao.upsertMeta(AppMetaEntity(KEY_SIMULATED_OFFLINE, offline.toString()))
+        if (!offline && networkMonitor.isOnline.value) {
+            syncPendingChanges()
+        }
+    }
+
+    suspend fun acceptTerms() {
+        dao.upsertMeta(AppMetaEntity(KEY_TERMS_ACCEPTED, "true"))
+        dao.enqueueSync(
+            SyncQueueEntity(
+                operationType = "ACCEPT_TERMS",
+                entityType = "PILOTO",
+                entityId = "saltillo_mx",
+                summary = "Términos del piloto Saltillo aceptados",
+                createdAtMillis = System.currentTimeMillis()
+            )
+        )
+        tryAutoSync()
+    }
+
+    suspend fun refreshOfflineSaltilloMap() {
+        val now = System.currentTimeMillis()
+        val version = "v2.5-saltillo"
+        val updated = SeedData.saltilloZones.map {
+            it.copy(cachedTileVersion = version, cachedAtMillis = now).toEntity()
+        }
+        dao.upsertZones(updated)
+        dao.upsertMeta(AppMetaEntity(KEY_MAP_VERSION, version))
+        dao.enqueueSync(
+            SyncQueueEntity(
+                operationType = "CACHE_MAP",
+                entityType = "MAPA",
+                entityId = "saltillo_tiles",
+                summary = "Paquete offline Saltillo ($version · 11 zonas) actualizado",
+                createdAtMillis = now
+            )
+        )
+        tryAutoSync()
+    }
+
+    suspend fun saveProject(project: ActiveProject, operation: String, summary: String) {
+        val localProject = project.copy(syncState = SyncState.PENDING_SYNC)
+        dao.upsertProject(localProject.toEntity())
+        dao.enqueueSync(
+            SyncQueueEntity(
+                operationType = operation,
+                entityType = "PROYECTO",
+                entityId = project.id,
+                summary = summary,
+                createdAtMillis = System.currentTimeMillis()
+            )
+        )
+        tryAutoSync()
+    }
+
+    suspend fun saveContractor(contractor: ContractorProfile, operation: String, summary: String) {
+        val local = contractor.copy(syncState = SyncState.PENDING_SYNC, updatedAtMillis = System.currentTimeMillis())
+        dao.upsertContractor(local.toEntity())
+        dao.enqueueSync(
+            SyncQueueEntity(
+                operationType = operation,
+                entityType = "CONTACTO",
+                entityId = contractor.id,
+                summary = summary,
+                createdAtMillis = System.currentTimeMillis()
+            )
+        )
+        tryAutoSync()
+    }
+
+    suspend fun updateClientCashBlock(clientName: String, blocked: Boolean, debtFlag: Boolean) {
+        val current = dao.observeClientContacts().first()
+        val match = current.firstOrNull { it.name.equals(clientName, ignoreCase = true) }
+        if (match != null) {
+            dao.upsertClientContact(match.copy(cashBlocked = blocked, debtFlag = debtFlag))
+            dao.enqueueSync(
+                SyncQueueEntity(
+                    operationType = "UPDATE_RULE",
+                    entityType = "CONTACTO",
+                    entityId = match.id,
+                    summary = if (blocked) "Efectivo desactivado para $clientName" else "Bloqueo levantado para $clientName",
+                    createdAtMillis = System.currentTimeMillis()
+                )
+            )
+            tryAutoSync()
+        }
+    }
+
+    suspend fun applyInflationAdjustment(percentIncrease: Double): Boolean {
+        if (percentIncrease <= 0.0) return false
+        val current = dao.observeTabulador().first()
+        val multiplier = 1.0 + (percentIncrease / 100.0)
+        val raised = current.map { item ->
+            val newPrice = kotlin.math.ceil(item.floorPriceMxn * multiplier)
+            item.copy(floorPriceMxn = maxOf(item.floorPriceMxn, newPrice))
+        }
+        dao.upsertTabuladorItems(raised)
+        dao.enqueueSync(
+            SyncQueueEntity(
+                operationType = "INFLATION_UP",
+                entityType = "TABULADOR",
+                entityId = "saltillo_floor",
+                summary = "Ajuste anual +${String.format("%.1f", percentIncrease)}% al tabulador piso",
+                createdAtMillis = System.currentTimeMillis()
+            )
+        )
+        tryAutoSync()
+        return true
+    }
+
+    private suspend fun tryAutoSync() {
+        val simOffline = dao.getMetaValue(KEY_SIMULATED_OFFLINE)?.toBoolean() ?: false
+        if (networkMonitor.isOnline.value && !simOffline) {
+            syncPendingChanges()
+        }
+    }
+
+    suspend fun setOsNotificationsEnabled(enabled: Boolean) {
+        dao.upsertMeta(AppMetaEntity(KEY_OS_NOTIF_ENABLED, enabled.toString()))
+    }
+
+    suspend fun saveAlert(alert: PushAlert, enqueue: Boolean = true) {
+        val local = alert.copy(syncState = if (enqueue) SyncState.PENDING_SYNC else SyncState.SYNCED)
+        dao.upsertAlert(local.toEntity())
+        if (enqueue) {
+            dao.enqueueSync(
+                SyncQueueEntity(
+                    operationType = "PUSH_ALERT",
+                    entityType = "ALERTA",
+                    entityId = alert.id,
+                    summary = "${alert.category.label}: ${alert.title}",
+                    createdAtMillis = alert.createdAtMillis
+                )
+            )
+            tryAutoSync()
+        }
+    }
+
+    suspend fun markAlertRead(id: String) {
+        dao.markAlertRead(id)
+    }
+
+    suspend fun markAllAlertsRead() {
+        dao.markAllAlertsRead()
+    }
+
+    suspend fun clearAlerts() {
+        dao.clearAlerts()
+    }
+
+    suspend fun syncPendingChanges(): Boolean {
+        val simOffline = dao.getMetaValue(KEY_SIMULATED_OFFLINE)?.toBoolean() ?: false
+        if (!networkMonitor.isOnline.value || simOffline) return false
+        _isSyncing.value = true
+        return try {
+            delay(650) // Realistic brief sync handshake
+            dao.markAllProjectsSynced()
+            dao.markAllContractorsSynced()
+            dao.markAllAlertsSynced()
+            dao.markQueueSynced()
+            dao.upsertMeta(AppMetaEntity(KEY_LAST_SYNC, System.currentTimeMillis().toString()))
+            true
+        } finally {
+            _isSyncing.value = false
+        }
+    }
+
+    companion object {
+        const val KEY_LAST_SYNC = "last_sync_millis"
+        const val KEY_SIMULATED_OFFLINE = "simulated_offline"
+        const val KEY_TERMS_ACCEPTED = "terms_accepted"
+        const val KEY_MAP_VERSION = "map_cache_version"
+        const val KEY_OS_NOTIF_ENABLED = "os_notifications_enabled"
+    }
+}
+
+// --- Mappers ---
+private fun SaltilloZoneEntity.toDomain() = SaltilloZone(
+    id, name, postalCode, mapX, mapY, isForeign, baseDistanceKmFromCenter, cachedTileVersion, cachedAtMillis
+)
+private fun SaltilloZone.toEntity() = SaltilloZoneEntity(
+    id, name, postalCode, mapX, mapY, isForeign, baseDistanceKmFromCenter, cachedTileVersion, cachedAtMillis
+)
+
+private fun TabuladorEntity.toDomain() = TabuladorItem(
+    id, concept, Trade.valueOf(tradeName), unit, floorPriceMxn, initialFloorPriceMxn,
+    suggestedMaterialCost, defaultMaterialBrand, isArchitectConcept
+)
+private fun TabuladorItem.toEntity() = TabuladorEntity(
+    id, concept, trade.name, unit, floorPriceMxn, initialFloorPriceMxn,
+    suggestedMaterialCost, defaultMaterialBrand, isArchitectConcept
+)
+
+private fun ClientContactEntity.toDomain() = ClientContact(
+    id, name, zoneName, phone, reputation, completedJobs, cashBlocked, debtFlag
+)
+private fun ClientContact.toEntity() = ClientContactEntity(
+    id, name, zoneName, phone, reputation, completedJobs, cashBlocked, debtFlag
+)
+
+private fun SyncQueueEntity.toDomain() = SyncQueueItem(
+    id, operationType, entityType, entityId, summary, createdAtMillis, retryCount, status
+)
+
+private fun ContractorEntity.toDomain() = ContractorProfile(
+    id = id,
+    businessName = businessName,
+    ownerName = ownerName,
+    trade = Trade.valueOf(tradeName),
+    isArchitect = isArchitect,
+    phone = phone,
+    whatsappDigits = whatsappDigits,
+    zoneId = zoneId,
+    zoneName = zoneName,
+    rating = rating,
+    completedWorks = completedWorks,
+    availability = AvailabilityStatus.valueOf(availabilityName),
+    vehicle = VehicleType.valueOf(vehicleName),
+    activeWorksCount = activeWorksCount,
+    maxConcurrentWorks = maxConcurrentWorks,
+    strikes = strikes,
+    quarantined = quarantined,
+    suspended = suspended,
+    mapX = mapX,
+    mapY = mapY,
+    etaMinutes = etaMinutes,
+    reelViewsTotal = reelViewsTotal,
+    whatsappClicksTotal = whatsappClicksTotal,
+    bio = bio,
+    clabe = clabe,
+    avatarResKey = avatarResKey,
+    emergencyAvailable = emergencyAvailable,
+    monthlyMetrics = decodeMonthlyMetrics(monthlyMetricsJson),
+    portfolio = decodePortfolio(portfolioJson),
+    reels = decodeReels(reelsJson),
+    syncState = runCatching { SyncState.valueOf(syncStateName) }.getOrDefault(SyncState.SYNCED),
+    updatedAtMillis = updatedAtMillis
+)
+
+private fun ContractorProfile.toEntity() = ContractorEntity(
+    id = id,
+    businessName = businessName,
+    ownerName = ownerName,
+    tradeName = trade.name,
+    isArchitect = isArchitect,
+    phone = phone,
+    whatsappDigits = whatsappDigits,
+    zoneId = zoneId,
+    zoneName = zoneName,
+    rating = rating,
+    completedWorks = completedWorks,
+    availabilityName = availability.name,
+    vehicleName = vehicle.name,
+    activeWorksCount = activeWorksCount,
+    maxConcurrentWorks = maxConcurrentWorks,
+    strikes = strikes,
+    quarantined = quarantined,
+    suspended = suspended,
+    mapX = mapX,
+    mapY = mapY,
+    etaMinutes = etaMinutes,
+    reelViewsTotal = reelViewsTotal,
+    whatsappClicksTotal = whatsappClicksTotal,
+    bio = bio,
+    clabe = clabe,
+    avatarResKey = avatarResKey,
+    emergencyAvailable = emergencyAvailable,
+    monthlyMetricsJson = encodeMonthlyMetrics(monthlyMetrics),
+    portfolioJson = encodePortfolio(portfolio),
+    reelsJson = encodeReels(reels),
+    syncStateName = syncState.name,
+    updatedAtMillis = updatedAtMillis
+)
+
+private fun ProjectEntity.toDomain() = ActiveProject(
+    id = id,
+    title = title,
+    clientName = clientName,
+    clientZoneId = clientZoneId,
+    clientZoneName = clientZoneName,
+    clientPhone = clientPhone,
+    clientReputation = clientReputation,
+    contractorId = contractorId,
+    contractorName = contractorName,
+    trade = Trade.valueOf(tradeName),
+    vehicle = VehicleType.valueOf(vehicleName),
+    distanceKm = distanceKm,
+    isForeign = isForeign,
+    isUrgent2h = isUrgent2h,
+    visitFeeMxn = visitFeeMxn,
+    visitPaymentMethod = VisitPaymentMethod.valueOf(visitPaymentMethodName),
+    receiptPhotoUri = receiptPhotoUri,
+    gpsArrivedAtMillis = gpsArrivedAtMillis,
+    waitMinutesLimit = waitMinutesLimit,
+    visitUnpaidIncident = visitUnpaidIncident,
+    contractorNoShowIncident = contractorNoShowIncident,
+    quotedSubtotalMxn = quotedSubtotalMxn,
+    includeIva = includeIva,
+    quoteHonestSeal = quoteHonestSeal,
+    status = ProjectStatus.valueOf(statusName),
+    clientConfirmedClose = clientConfirmedClose,
+    contractorConfirmedClose = contractorConfirmedClose,
+    annexes = decodeAnnexes(annexesJson),
+    disputeOutcome = disputeOutcomeName?.let { runCatching { DisputeOutcome.valueOf(it) }.getOrNull() },
+    disputeRemainingHours = disputeRemainingHours,
+    disputeRemainingMinutes = disputeRemainingMinutes,
+    clientEvidenceNote = clientEvidenceNote,
+    contractorEvidenceNote = contractorEvidenceNote,
+    clientEvidenceUri = clientEvidenceUri,
+    contractorEvidenceUri = contractorEvidenceUri,
+    createdAtMillis = createdAtMillis,
+    syncState = runCatching { SyncState.valueOf(syncStateName) }.getOrDefault(SyncState.SYNCED)
+)
+
+private fun ActiveProject.toEntity() = ProjectEntity(
+    id = id,
+    title = title,
+    clientName = clientName,
+    clientZoneId = clientZoneId,
+    clientZoneName = clientZoneName,
+    clientPhone = clientPhone,
+    clientReputation = clientReputation,
+    contractorId = contractorId,
+    contractorName = contractorName,
+    tradeName = trade.name,
+    vehicleName = vehicle.name,
+    distanceKm = distanceKm,
+    isForeign = isForeign,
+    isUrgent2h = isUrgent2h,
+    visitFeeMxn = visitFeeMxn,
+    visitPaymentMethodName = visitPaymentMethod.name,
+    receiptPhotoUri = receiptPhotoUri,
+    gpsArrivedAtMillis = gpsArrivedAtMillis,
+    waitMinutesLimit = waitMinutesLimit,
+    visitUnpaidIncident = visitUnpaidIncident,
+    contractorNoShowIncident = contractorNoShowIncident,
+    quotedSubtotalMxn = quotedSubtotalMxn,
+    includeIva = includeIva,
+    quoteHonestSeal = quoteHonestSeal,
+    statusName = status.name,
+    clientConfirmedClose = clientConfirmedClose,
+    contractorConfirmedClose = contractorConfirmedClose,
+    annexesJson = encodeAnnexes(annexes),
+    disputeOutcomeName = disputeOutcome?.name,
+    disputeRemainingHours = disputeRemainingHours,
+    disputeRemainingMinutes = disputeRemainingMinutes,
+    clientEvidenceNote = clientEvidenceNote,
+    contractorEvidenceNote = contractorEvidenceNote,
+    clientEvidenceUri = clientEvidenceUri,
+    contractorEvidenceUri = contractorEvidenceUri,
+    createdAtMillis = createdAtMillis,
+    syncStateName = syncState.name
+)
+
+// JSON Serialization Helpers (zero external deps)
+private fun encodeMonthlyMetrics(list: List<MonthlyMetric>): String = JSONArray().apply {
+    list.forEach { m ->
+        put(JSONObject().apply {
+            put("month", m.month)
+            put("quoted", m.quotedMxn)
+            put("closed", m.closedMxn)
+        })
+    }
+}.toString()
+
+private fun decodeMonthlyMetrics(json: String): List<MonthlyMetric> = runCatching {
+    val arr = JSONArray(json)
+    List(arr.length()) { i ->
+        val o = arr.getJSONObject(i)
+        MonthlyMetric(o.getString("month"), o.getDouble("quoted"), o.getDouble("closed"))
+    }
+}.getOrDefault(emptyList())
+
+private fun encodePortfolio(list: List<PortfolioItem>): String = JSONArray().apply {
+    list.forEach { p ->
+        put(JSONObject().apply {
+            put("id", p.id)
+            put("title", p.title)
+            put("date", p.projectDate)
+            put("zone", p.zoneName)
+            put("verified", p.verifiedInApp)
+            put("img", p.imageResKey)
+            put("before", p.beforeSummary)
+            put("after", p.afterSummary)
+            put("uri", p.customPhotoUri ?: "")
+        })
+    }
+}.toString()
+
+private fun decodePortfolio(json: String): List<PortfolioItem> = runCatching {
+    val arr = JSONArray(json)
+    List(arr.length()) { i ->
+        val o = arr.getJSONObject(i)
+        val uri = o.optString("uri").takeIf { it.isNotBlank() }
+        PortfolioItem(
+            o.getString("id"), o.getString("title"), o.getString("date"),
+            o.getString("zone"), o.getBoolean("verified"), o.getString("img"),
+            o.getString("before"), o.getString("after"), uri
+        )
+    }
+}.getOrDefault(emptyList())
+
+private fun encodeReels(list: List<ReelItem>): String = JSONArray().apply {
+    list.forEach { r ->
+        put(JSONObject().apply {
+            put("id", r.id)
+            put("cid", r.contractorId)
+            put("title", r.title)
+            put("zone", r.zoneName)
+            put("views", r.views)
+            put("likes", r.likes)
+            put("dur", r.durationSec)
+            put("img", r.imageResKey)
+            put("uri", r.customPhotoUri ?: "")
+        })
+    }
+}.toString()
+
+private fun decodeReels(json: String): List<ReelItem> = runCatching {
+    val arr = JSONArray(json)
+    List(arr.length()) { i ->
+        val o = arr.getJSONObject(i)
+        val uri = o.optString("uri").takeIf { it.isNotBlank() }
+        ReelItem(
+            o.getString("id"), o.getString("cid"), o.getString("title"),
+            o.getString("zone"), o.getInt("views"), o.getInt("likes"),
+            o.getInt("dur"), o.getString("img"), uri
+        )
+    }
+}.getOrDefault(emptyList())
+
+private fun encodeAnnexes(list: List<ScopeChangeAnnex>): String = JSONArray().apply {
+    list.forEach { a ->
+        put(JSONObject().apply {
+            put("id", a.id)
+            put("concept", a.conceptName)
+            put("unit", a.unit)
+            put("qty", a.quantity)
+            put("price", a.unitPriceMxn)
+            put("days", a.extraDays)
+            put("pay", a.paymentMethod.name)
+            put("note", a.note)
+            put("uri", a.photoUri ?: "")
+            put("approved", when (a.approvedByClient) { true -> "TRUE"; false -> "FALSE"; null -> "NULL" })
+            put("paid", a.paid)
+            put("ts", a.createdAtMillis)
+            put("hash", a.sealedHash ?: "")
+        })
+    }
+}.toString()
+
+private fun decodeAnnexes(json: String): List<ScopeChangeAnnex> = runCatching {
+    val arr = JSONArray(json)
+    List(arr.length()) { i ->
+        val o = arr.getJSONObject(i)
+        ScopeChangeAnnex(
+            id = o.getString("id"),
+            conceptName = o.getString("concept"),
+            unit = o.getString("unit"),
+            quantity = o.getDouble("qty"),
+            unitPriceMxn = o.getDouble("price"),
+            extraDays = o.getInt("days"),
+            paymentMethod = VisitPaymentMethod.valueOf(o.getString("pay")),
+            note = o.getString("note"),
+            photoUri = o.optString("uri").takeIf { it.isNotBlank() },
+            approvedByClient = when (o.optString("approved")) {
+                "TRUE" -> true
+                "FALSE" -> false
+                else -> null
+            },
+            paid = o.getBoolean("paid"),
+            createdAtMillis = o.optLong("ts", System.currentTimeMillis()),
+            sealedHash = o.optString("hash").takeIf { it.isNotBlank() }
+        )
+    }
+}.getOrDefault(emptyList())
+
+private fun PushAlertEntity.toDomain() = PushAlert(
+    id = id,
+    category = runCatching { AlertCategory.valueOf(categoryName) }.getOrDefault(AlertCategory.SYSTEM_SYNC),
+    severity = runCatching { AlertSeverity.valueOf(severityName) }.getOrDefault(AlertSeverity.INFO),
+    title = title,
+    message = message,
+    projectId = projectId,
+    zoneName = zoneName,
+    targetTabName = targetTabName,
+    countdownLabel = countdownLabel,
+    createdAtMillis = createdAtMillis,
+    isRead = isRead,
+    syncState = runCatching { SyncState.valueOf(syncStateName) }.getOrDefault(SyncState.SYNCED)
+)
+
+private fun PushAlert.toEntity() = PushAlertEntity(
+    id = id,
+    categoryName = category.name,
+    severityName = severity.name,
+    title = title,
+    message = message,
+    projectId = projectId,
+    zoneName = zoneName,
+    targetTabName = targetTabName,
+    countdownLabel = countdownLabel,
+    createdAtMillis = createdAtMillis,
+    isRead = isRead,
+    syncStateName = syncState.name
+)
